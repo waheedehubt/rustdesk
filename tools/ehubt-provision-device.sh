@@ -43,11 +43,19 @@ echo "==> 4/6 Exclude from battery optimization - reliable boot-start"
 "${ADB[@]}" shell dumpsys deviceidle whitelist +"$PKG"
 
 echo "==> 5/6 Enable Accessibility (input control) - persists across reboots"
+# INPUT_SVC is a fixed constant. EXISTING is read from the device; the accessibility
+# list is ':'-separated component names, so validate it against that charset before
+# we splice INPUT_SVC in and pass it back to the device shell (no metacharacters).
 EXISTING="$("${ADB[@]}" shell settings get secure enabled_accessibility_services | tr -d '\r')"
 if [ "$EXISTING" = "null" ] || [ -z "$EXISTING" ]; then
   "${ADB[@]}" shell settings put secure enabled_accessibility_services "$INPUT_SVC"
-elif ! printf '%s' "$EXISTING" | grep -q "$INPUT_SVC"; then
-  "${ADB[@]}" shell settings put secure enabled_accessibility_services "${EXISTING}:${INPUT_SVC}"
+elif printf '%s' "$EXISTING" | grep -q "$INPUT_SVC"; then
+  : # already enabled
+elif printf '%s' "$EXISTING" | grep -Eq '^[A-Za-z0-9_./$:]+$'; then
+  "${ADB[@]}" shell "settings put secure enabled_accessibility_services '${EXISTING}:${INPUT_SVC}'"
+else
+  echo "   ! Unexpected enabled_accessibility_services value; not modifying it." >&2
+  echo "   ! Turn on the 'eHubt Support' accessibility service manually in Settings." >&2
 fi
 "${ADB[@]}" shell settings put secure accessibility_enabled 1
 
