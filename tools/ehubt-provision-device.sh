@@ -14,6 +14,7 @@
 # root / Knox / MDM alternatives.
 
 set -euo pipefail
+export LC_ALL=C   # ASCII-only ranges for the validation below
 
 PKG="com.carriez.flutter_hbb"
 INPUT_SVC="${PKG}/${PKG}.InputService"
@@ -49,9 +50,11 @@ echo "==> 5/6 Enable Accessibility (input control) - persists across reboots"
 EXISTING="$("${ADB[@]}" shell settings get secure enabled_accessibility_services | tr -d '\r')"
 if [ "$EXISTING" = "null" ] || [ -z "$EXISTING" ]; then
   "${ADB[@]}" shell settings put secure enabled_accessibility_services "$INPUT_SVC"
-elif printf '%s' "$EXISTING" | grep -q "$INPUT_SVC"; then
+elif [[ "$EXISTING" == *"$INPUT_SVC"* ]]; then
   : # already enabled
-elif printf '%s' "$EXISTING" | grep -Eq '^[A-Za-z0-9_./$:]+$'; then
+elif [[ "$EXISTING" =~ ^[A-Za-z0-9_./$:]+$ ]]; then
+  # Bash [[ =~ ]] anchors match the whole string, so an embedded newline or any
+  # other metacharacter is rejected -> safe to pass single-quoted to the shell.
   "${ADB[@]}" shell "settings put secure enabled_accessibility_services '${EXISTING}:${INPUT_SVC}'"
 else
   echo "   ! Unexpected enabled_accessibility_services value; not modifying it." >&2
