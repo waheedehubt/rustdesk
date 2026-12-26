@@ -26,12 +26,19 @@ const PASSWORD_LEN: usize = 24;
 #[cfg(any(windows, target_os = "android"))]
 const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Whether this device has completed eHubt enrolment. Used both to skip the worker
+/// and to gate unattended approve mode (see common::load_custom_client).
+#[cfg(any(windows, target_os = "android"))]
+pub fn is_enrolled() -> bool {
+    LocalConfig::get_option(ENROLLED_FLAG) == "Y"
+}
+
 /// Start the enrolment worker. No-op on non-fleet platforms, when already
 /// enrolled, or when no per-install enrolment token is present.
 pub fn start() {
     #[cfg(any(windows, target_os = "android"))]
     {
-        if LocalConfig::get_option(ENROLLED_FLAG) == "Y" {
+        if is_enrolled() {
             return;
         }
         if LocalConfig::get_option(ENROL_TOKEN_OPTION).trim().is_empty() {
@@ -61,7 +68,7 @@ async fn enrol_worker() {
 
 #[cfg(any(windows, target_os = "android"))]
 async fn try_enrol_once() -> EnrolOutcome {
-    if LocalConfig::get_option(ENROLLED_FLAG) == "Y" {
+    if is_enrolled() {
         return EnrolOutcome::Done;
     }
     let token = LocalConfig::get_option(ENROL_TOKEN_OPTION);
@@ -80,32 +87,52 @@ async fn try_enrol_once() -> EnrolOutcome {
     }
     let password = gen_password();
     let body = serde_json::json!({ "device_id": id, "password": password }).to_string();
-    let header = format!("Authorization: Bearer {}", token);
+    // Strict HTTPS client: it validates the eHubt certificate and never downgrades
+    // verification or falls back to a raw TCP tunnel -- this request carries a
+    // credential, so a TLS failure must fail the request, not weaken it.
+    let client = match crate::hbbs_http::create_http_client_async_with_url_strict(ENROL_URL).await {
+        Ok(client) => client,
+        Err(err) => {
+            log::warn!("eHubt enrolment: strict HTTPS client unavailable; retrying: {err}");
+            return EnrolOutcome::Retry;
+        }
+    };
     // Report to eHubt first; only persist the password locally on success, so the
     // device never ends up reachable with a password the panel does not have.
-    match crate::post_request_with_status(ENROL_URL.to_owned(), body, &header).await {
-        Ok((200, _)) => {
-            if set_permanent_password(&password) {
-                LocalConfig::set_option(ENROLLED_FLAG.to_owned(), "Y".to_owned());
-                // Single-use: drop the token so it is not left on disk.
+    let resp = client
+        .post(ENROL_URL)
+        .header("Authorization", format!("Bearer {}", token))
+        .header("Content-Type", "application/json")
+        .timeout(std::time::Duration::from_secs(20))
+        .body(body)
+        .send()
+        .await;
+    match resp {
+        Ok(r) => match r.status().as_u16() {
+            200 => {
+                if set_permanent_password(&password) {
+                    LocalConfig::set_option(ENROLLED_FLAG.to_owned(), "Y".to_owned());
+                    // Single-use: drop the token so it is not left on disk.
+                    LocalConfig::set_option(ENROL_TOKEN_OPTION.to_owned(), "".to_owned());
+                    log::info!("eHubt enrolment complete");
+                    EnrolOutcome::Done
+                } else {
+                    log::error!("eHubt enrolment reported ok but local password set failed; retrying");
+                    EnrolOutcome::Retry
+                }
+            }
+            401 => {
+                // Invalid/expired token will never become valid: stop and drop it.
                 LocalConfig::set_option(ENROL_TOKEN_OPTION.to_owned(), "".to_owned());
-                log::info!("eHubt enrolment complete");
-                EnrolOutcome::Done
-            } else {
-                log::error!("eHubt enrolment reported ok but local password set failed; retrying");
+                log::error!("eHubt enrolment rejected (401): invalid or expired enrolment token");
+                EnrolOutcome::Stop
+            }
+            status => {
+                log::warn!("eHubt enrolment unexpected status {status}; retrying");
                 EnrolOutcome::Retry
             }
-        }
-        Ok((401, _)) => {
-            // Invalid/expired token will never become valid: stop and drop it.
-            LocalConfig::set_option(ENROL_TOKEN_OPTION.to_owned(), "".to_owned());
-            log::error!("eHubt enrolment rejected (401): invalid or expired enrolment token");
-            EnrolOutcome::Stop
-        }
-        Ok((status, _)) => {
-            log::warn!("eHubt enrolment unexpected status {status}; retrying");
-            EnrolOutcome::Retry
-        }
+        },
+        // Includes TLS/verification errors: retry, never weaken the request.
         Err(err) => {
             log::warn!("eHubt enrolment request failed; retrying: {err}");
             EnrolOutcome::Retry

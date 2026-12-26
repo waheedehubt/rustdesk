@@ -2526,12 +2526,13 @@ pub fn load_custom_client() {
         );
     }
     // Branded fleet clients are unattended: once a device has finished eHubt
-    // enrolment (its unique permanent password is set, see hbbs_http::ehubt_enrol)
-    // pin password-only approve mode so panel connections need no manual Accept.
-    // Gated on an existing permanent password so a not-yet-enrolled device stays
-    // reachable rather than becoming unreachable with no password and no prompt.
+    // enrolment (see hbbs_http::ehubt_enrol) pin password-only approve mode so panel
+    // connections need no manual Accept. Gated on the enrolment flag AND an existing
+    // permanent password, so only a device actually enrolled with eHubt goes
+    // unattended -- a stray permanent password from some other source does not flip
+    // approve mode, and a not-yet-enrolled device keeps its default behaviour.
     #[cfg(any(windows, target_os = "android"))]
-    if config::Config::has_permanent_password() {
+    if crate::hbbs_http::ehubt_enrol::is_enrolled() && config::Config::has_permanent_password() {
         config::OVERWRITE_SETTINGS
             .write()
             .unwrap()
