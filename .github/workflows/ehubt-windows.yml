@@ -1,10 +1,17 @@
 name: eHubt Support Windows build
 
 # Builds the self-extracting Windows installer (x64), adapted from the
-# "build-for-windows-flutter" job in flutter-build.yml. The installer is uploaded as a workflow
-# artifact and published to the "ehubt-windows" prerelease for a stable public download URL.
+# "build-for-windows-flutter" job in flutter-build.yml. The installer is always uploaded as a
+# workflow artifact. It is published to the "ehubt-windows" prerelease (the stable public download
+# URL) ONLY on a manual run with the `publish` input checked; branch pushes build and validate the
+# code without touching the live download.
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish the installer to the ehubt-windows prerelease (REPLACES the live public download). Leave unchecked for a compile/build check that publishes nothing."
+        type: boolean
+        default: false
   push:
     branches: [ehubt-windows]
 
@@ -207,6 +214,11 @@ jobs:
   # the compile steps, which run third-party build code (supply-chain hardening).
   publish-release:
     needs: [build-windows]
+    # Publish ONLY on a deliberate manual run with publish=true. A branch push (or a dispatch
+    # with publish unchecked) runs build-windows for validation but skips this job, so a
+    # compile/build check never replaces the live public download. Both conditions must hold:
+    # on a push the inputs context is absent, so inputs.publish is falsy regardless.
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

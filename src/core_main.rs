@@ -443,6 +443,27 @@ pub fn core_main() -> Option<CoreMainAction> {
                 }
             }
             return None;
+        } else if args[0] == "--set-enrolment-token" {
+            // eHubt fleet enrolment: store the per-install, short-lived Bearer token
+            // that hbbs_http::ehubt_enrol reads at runtime (option key kept in step
+            // with ENROL_TOKEN_OPTION there). Set it before the service starts: the
+            // worker reads it once at startup. Elevated + installed so it lands in the
+            // service's config store rather than a per-user one.
+            if crate::platform::is_installed() && is_root() {
+                match args.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    Some(token) => {
+                        config::LocalConfig::set_option(
+                            "ehubt-enrolment-token".to_owned(),
+                            token.to_owned(),
+                        );
+                        println!("Enrolment token set.");
+                    }
+                    None => println!("Usage: --set-enrolment-token <token>"),
+                }
+            } else {
+                println!("Installation and administrative privileges required!");
+            }
+            return None;
         } else if args[0] == "--set-unlock-pin" {
             if config::Config::is_disable_unlock_pin() {
                 println!("Unlock PIN is disabled!");

@@ -25,6 +25,10 @@ const ENROL_TOKEN_OPTION: &str = "ehubt-enrolment-token";
 const PASSWORD_LEN: usize = 24;
 #[cfg(any(windows, target_os = "android"))]
 const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+// Cap for the retry backoff, so a device that never finishes binding stops hammering
+// the endpoint every 30s forever and settles to one attempt per this interval.
+#[cfg(any(windows, target_os = "android"))]
+const MAX_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 /// Whether this device has completed eHubt enrolment. Used both to skip the worker
 /// and to gate unattended approve mode (see common::load_custom_client).
@@ -58,10 +62,14 @@ enum EnrolOutcome {
 #[cfg(any(windows, target_os = "android"))]
 #[tokio::main(flavor = "current_thread")]
 async fn enrol_worker() {
+    let mut delay = RETRY_INTERVAL;
     loop {
         match try_enrol_once().await {
             EnrolOutcome::Done | EnrolOutcome::Stop => return,
-            EnrolOutcome::Retry => tokio::time::sleep(RETRY_INTERVAL).await,
+            EnrolOutcome::Retry => {
+                tokio::time::sleep(delay).await;
+                delay = std::cmp::min(delay * 2, MAX_RETRY_INTERVAL);
+            }
         }
     }
 }
