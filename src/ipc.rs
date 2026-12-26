@@ -1070,6 +1070,12 @@ async fn handle(data: Data, stream: &mut Connection) {
                     crate::audio_service::set_voice_call_input_device(Some(value), true);
                 } else if name == "unlock-pin" {
                     Config::set_unlock_pin(&value);
+                } else if name == "ehubt-enrolment-token" {
+                    // eHubt fleet enrolment: the service owns its config store, so the token
+                    // forwarded from the elevated CLI is written here (correct security context)
+                    // and the enrolment worker is (re)started at once -- no service restart needed.
+                    config::LocalConfig::set_option(name.clone(), value);
+                    crate::hbbs_http::ehubt_enrol::start();
                 } else {
                     return;
                 }
@@ -1854,6 +1860,17 @@ pub fn set_permanent_password(v: String) -> ResultType<()> {
 #[tokio::main(flavor = "current_thread")]
 pub async fn set_permanent_password_with_ack(v: String) -> ResultType<bool> {
     set_permanent_password_with_ack_async(v).await
+}
+
+// Forward the eHubt enrolment token to the running service over the privileged IPC channel.
+// The service stores it in its own config and starts the enrolment worker; the token is never
+// echoed back, and is passed in memory rather than on the command line.
+#[tokio::main(flavor = "current_thread")]
+pub async fn set_enrolment_token(v: String) -> ResultType<()> {
+    let ms_timeout = 1_000;
+    let mut c = connect(ms_timeout, "").await?;
+    c.send_config("ehubt-enrolment-token", v).await?;
+    Ok(())
 }
 
 async fn set_permanent_password_with_ack_async(v: String) -> ResultType<bool> {

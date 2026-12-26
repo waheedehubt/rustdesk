@@ -30,6 +30,12 @@ const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 #[cfg(any(windows, target_os = "android"))]
 const MAX_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
+// At most one enrolment worker per process: start() may be called more than once
+// (at service start, and again when the token arrives over IPC), and two concurrent
+// workers could report two different passwords and leave the local one out of step.
+#[cfg(any(windows, target_os = "android"))]
+static WORKER_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Whether this device has completed eHubt enrolment. Used both to skip the worker
 /// and to gate unattended approve mode (see common::load_custom_client).
 #[cfg(any(windows, target_os = "android"))]
@@ -38,7 +44,7 @@ pub fn is_enrolled() -> bool {
 }
 
 /// Start the enrolment worker. No-op on non-fleet platforms, when already
-/// enrolled, or when no per-install enrolment token is present.
+/// enrolled, when no per-install enrolment token is present, or if already running.
 pub fn start() {
     #[cfg(any(windows, target_os = "android"))]
     {
@@ -48,7 +54,15 @@ pub fn start() {
         if LocalConfig::get_option(ENROL_TOKEN_OPTION).trim().is_empty() {
             return;
         }
-        std::thread::spawn(enrol_worker);
+        if WORKER_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        // Clear the flag when the worker exits so a fresh token (e.g. re-sent after a
+        // 401) can start it again, while a concurrent start() is still refused.
+        std::thread::spawn(|| {
+            enrol_worker();
+            WORKER_STARTED.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
     }
 }
 

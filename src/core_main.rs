@@ -444,21 +444,22 @@ pub fn core_main() -> Option<CoreMainAction> {
             }
             return None;
         } else if args[0] == "--set-enrolment-token" {
-            // eHubt fleet enrolment: store the per-install, short-lived Bearer token
-            // that hbbs_http::ehubt_enrol reads at runtime (option key kept in step
-            // with ENROL_TOKEN_OPTION there). Set it before the service starts: the
-            // worker reads it once at startup. Elevated + installed so it lands in the
-            // service's config store rather than a per-user one.
+            // eHubt fleet enrolment: forward the per-install Bearer token to the running
+            // service over the privileged IPC channel (the service stores it in its own
+            // config and starts the enrolment worker). The token is read from stdin, never
+            // from argv, so it is not exposed on the process command line to other users.
             if crate::platform::is_installed() && is_root() {
-                match args.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                    Some(token) => {
-                        config::LocalConfig::set_option(
-                            "ehubt-enrolment-token".to_owned(),
-                            token.to_owned(),
-                        );
-                        println!("Enrolment token set.");
+                use std::io::Read;
+                let mut token = String::new();
+                if std::io::stdin().read_to_string(&mut token).is_ok()
+                    && !token.trim().is_empty()
+                {
+                    match crate::ipc::set_enrolment_token(token.trim().to_owned()) {
+                        Ok(()) => println!("Enrolment token sent to service."),
+                        Err(err) => println!("{err}"),
                     }
-                    None => println!("Usage: --set-enrolment-token <token>"),
+                } else {
+                    println!("Provide the token on stdin, e.g. with the service running: echo <token> | <exe> --set-enrolment-token");
                 }
             } else {
                 println!("Installation and administrative privileges required!");
