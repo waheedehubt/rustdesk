@@ -1,0 +1,148 @@
+// One-shot eHubt enrolment for branded Windows/Android fleet clients.
+//
+// Runs in the server process beside the hbbs sync. Once the device id is
+// server-confirmed it generates a unique strong permanent password, reports it to
+// the eHubt platform, and only then sets it locally -- so a device the panel does
+// not yet know about never becomes reachable. No-op if already enrolled or if no
+// per-install enrolment token was provided. The password and token are never
+// logged.
+
+#[cfg(any(windows, target_os = "android"))]
+use hbb_common::{
+    config::{Config, LocalConfig},
+    log,
+    rand::{rngs::OsRng, RngCore},
+    tokio,
+};
+
+#[cfg(any(windows, target_os = "android"))]
+const ENROL_URL: &str = "https://app.ehubt.io/api/remote-devices/enroll";
+#[cfg(any(windows, target_os = "android"))]
+const ENROLLED_FLAG: &str = "ehubt-enrolled";
+#[cfg(any(windows, target_os = "android"))]
+const ENROL_TOKEN_OPTION: &str = "ehubt-enrolment-token";
+#[cfg(any(windows, target_os = "android"))]
+const PASSWORD_LEN: usize = 24;
+#[cfg(any(windows, target_os = "android"))]
+const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Start the enrolment worker. No-op on non-fleet platforms, when already
+/// enrolled, or when no per-install enrolment token is present.
+pub fn start() {
+    #[cfg(any(windows, target_os = "android"))]
+    {
+        if LocalConfig::get_option(ENROLLED_FLAG) == "Y" {
+            return;
+        }
+        if LocalConfig::get_option(ENROL_TOKEN_OPTION).trim().is_empty() {
+            return;
+        }
+        std::thread::spawn(enrol_worker);
+    }
+}
+
+#[cfg(any(windows, target_os = "android"))]
+enum EnrolOutcome {
+    Done,
+    Stop,
+    Retry,
+}
+
+#[cfg(any(windows, target_os = "android"))]
+#[tokio::main(flavor = "current_thread")]
+async fn enrol_worker() {
+    loop {
+        match try_enrol_once().await {
+            EnrolOutcome::Done | EnrolOutcome::Stop => return,
+            EnrolOutcome::Retry => tokio::time::sleep(RETRY_INTERVAL).await,
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "android"))]
+async fn try_enrol_once() -> EnrolOutcome {
+    if LocalConfig::get_option(ENROLLED_FLAG) == "Y" {
+        return EnrolOutcome::Done;
+    }
+    let token = LocalConfig::get_option(ENROL_TOKEN_OPTION);
+    let token = token.trim();
+    if token.is_empty() {
+        return EnrolOutcome::Stop;
+    }
+    // Bind the reported password to the server-confirmed id, so eHubt keys it by
+    // the same id the device actually registers under.
+    if !Config::get_key_confirmed() {
+        return EnrolOutcome::Retry;
+    }
+    let id = Config::get_id();
+    if id.is_empty() {
+        return EnrolOutcome::Retry;
+    }
+    let password = gen_password();
+    let body = serde_json::json!({ "device_id": id, "password": password }).to_string();
+    let header = format!("Authorization: Bearer {}", token);
+    // Report to eHubt first; only persist the password locally on success, so the
+    // device never ends up reachable with a password the panel does not have.
+    match crate::post_request_with_status(ENROL_URL.to_owned(), body, &header).await {
+        Ok((200, _)) => {
+            if set_permanent_password(&password) {
+                LocalConfig::set_option(ENROLLED_FLAG.to_owned(), "Y".to_owned());
+                // Single-use: drop the token so it is not left on disk.
+                LocalConfig::set_option(ENROL_TOKEN_OPTION.to_owned(), "".to_owned());
+                log::info!("eHubt enrolment complete");
+                EnrolOutcome::Done
+            } else {
+                log::error!("eHubt enrolment reported ok but local password set failed; retrying");
+                EnrolOutcome::Retry
+            }
+        }
+        Ok((401, _)) => {
+            // Invalid/expired token will never become valid: stop and drop it.
+            LocalConfig::set_option(ENROL_TOKEN_OPTION.to_owned(), "".to_owned());
+            log::error!("eHubt enrolment rejected (401): invalid or expired enrolment token");
+            EnrolOutcome::Stop
+        }
+        Ok((status, _)) => {
+            log::warn!("eHubt enrolment unexpected status {status}; retrying");
+            EnrolOutcome::Retry
+        }
+        Err(err) => {
+            log::warn!("eHubt enrolment request failed; retrying: {err}");
+            EnrolOutcome::Retry
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "android"))]
+fn gen_password() -> String {
+    // 62-char alphabet; reject bytes >= 248 (62*4) so the modulo is unbiased.
+    // Uses only OsRng::fill_bytes (a CSPRNG) to stay independent of the rand
+    // version hbb_common pins.
+    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut out = String::with_capacity(PASSWORD_LEN);
+    let mut buf = [0u8; 32];
+    while out.len() < PASSWORD_LEN {
+        OsRng.fill_bytes(&mut buf);
+        for &b in buf.iter() {
+            if b < 248 {
+                out.push(CHARS[(b % 62) as usize] as char);
+                if out.len() == PASSWORD_LEN {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(any(windows, target_os = "android"))]
+fn set_permanent_password(password: &str) -> bool {
+    if Config::is_disable_change_permanent_password() {
+        log::error!("eHubt enrolment: permanent password change is disabled");
+        return false;
+    }
+    crate::trusted_devices::config::set_password(password).unwrap_or_else(|err| {
+        log::error!("eHubt enrolment: set permanent password failed: {err}");
+        false
+    })
+}

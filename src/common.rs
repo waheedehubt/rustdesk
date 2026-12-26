@@ -2525,6 +2525,18 @@ pub fn load_custom_client() {
             "https://remote.pkchip.com".to_owned(),
         );
     }
+    // Branded fleet clients are unattended: once a device has finished eHubt
+    // enrolment (its unique permanent password is set, see hbbs_http::ehubt_enrol)
+    // pin password-only approve mode so panel connections need no manual Accept.
+    // Gated on an existing permanent password so a not-yet-enrolled device stays
+    // reachable rather than becoming unreachable with no password and no prompt.
+    #[cfg(any(windows, target_os = "android"))]
+    if config::Config::has_permanent_password() {
+        config::OVERWRITE_SETTINGS
+            .write()
+            .unwrap()
+            .insert(keys::OPTION_APPROVE_MODE.to_owned(), "password".to_owned());
+    }
     #[cfg(debug_assertions)]
     if let Ok(data) = std::fs::read_to_string("./custom.txt") {
         read_custom_client(data.trim());
