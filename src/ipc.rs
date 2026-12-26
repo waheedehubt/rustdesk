@@ -1008,6 +1008,9 @@ async fn handle(data: Data, stream: &mut Connection) {
                     value = crate::audio_service::get_voice_call_input_device();
                 } else if name == "unlock-pin" {
                     value = Some(Config::get_unlock_pin());
+                } else if name == "ehubt-managed" {
+                    let managed = crate::hbbs_http::ehubt_enrol::is_managed();
+                    value = Some(if managed { "Y" } else { "N" }.to_owned());
                 } else {
                     value = None;
                 }

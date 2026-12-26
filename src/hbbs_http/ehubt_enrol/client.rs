@@ -1,0 +1,296 @@
+use super::state::{Call, Env, Reply, State, Worker};
+use base::config::keys;
+use hbb_common::{
+    bail,
+    config::{self, decode_permanent_password_h1_from_storage, load_path, store_path, Config},
+    log,
+    rand::{rngs::OsRng, RngCore},
+    sodiumoxide::crypto::hash::sha256,
+    tokio, ResultType,
+};
+use std::{
+    collections::HashMap,
+    sync::{Condvar, Mutex, Once},
+    time::{Duration, Instant},
+};
+
+const API_URL: &str = "https://app.ehubt.io/api/remote-devices";
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Default)]
+struct Signal {
+    wake: bool,
+    session_changed: bool,
+}
+
+static SIGNAL: Mutex<Signal> = Mutex::new(Signal {
+    wake: false,
+    session_changed: false,
+});
+static WAKE: Condvar = Condvar::new();
+
+// In its own file beside the password, not in the shared options: those are readable over IPC.
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+fn state_file_name() -> String {
+    format!("{}_ehubt.toml", crate::get_app_name())
+}
+
+fn load_state() -> State {
+    State::from_map(&load_path(Config::path(state_file_name())))
+}
+
+fn read_state() -> State {
+    STATE
+        .lock()
+        .unwrap()
+        .get_or_insert_with(load_state)
+        .clone()
+}
+
+fn update_state(change: &mut dyn FnMut(&mut State)) -> bool {
+    let mut cached = STATE.lock().unwrap();
+    let current = cached.get_or_insert_with(load_state);
+    let mut state = current.clone();
+    change(&mut state);
+    if *current == state {
+        return true;
+    }
+    if let Err(err) = store_path(Config::path(state_file_name()), state.to_map()) {
+        log::error!("eHubt: could not save the enrolment state: {err}");
+        return false;
+    }
+    *current = state;
+    true
+}
+
+/// Whether this device has completed eHubt enrolment. Also gates unattended approve mode (see
+/// common::load_custom_client).
+pub fn is_enrolled() -> bool {
+    read_state().enrolled
+}
+
+/// Whether eHubt has ever set this device's password, so that no older copy of it may come back.
+pub fn is_managed() -> bool {
+    read_state().managed
+}
+
+/// Store a per-install enrolment token (forwarded from the CLI over service IPC) and wake the
+/// worker. False if it was ignored because the device is already enrolled, so the caller can
+/// say so without echoing the token.
+pub fn receive_token(token: String) -> bool {
+    let token = token.trim();
+    let mut accepted = false;
+    let saved = update_state(&mut |state| {
+        accepted = !state.enrolled && !token.is_empty();
+        if accepted {
+            state.token = token.to_owned();
+        }
+    });
+    if !accepted {
+        log::warn!("Ignoring enrolment token: device already enrolled");
+        return false;
+    }
+    if saved {
+        wake(false);
+    }
+    saved
+}
+
+/// An authenticated session has opened or closed.
+pub fn session_changed() {
+    wake(true);
+}
+
+fn wake(session_changed: bool) {
+    let mut signal = SIGNAL.lock().unwrap();
+    signal.wake = true;
+    signal.session_changed |= session_changed;
+    WAKE.notify_one();
+}
+
+/// Returns early on a signal; true if a session changed.
+fn wait(timeout: Option<Duration>) -> bool {
+    let signal = SIGNAL.lock().unwrap();
+    let mut signal = match timeout {
+        Some(timeout) => {
+            WAKE.wait_timeout_while(signal, timeout, |s| !s.wake)
+                .unwrap()
+                .0
+        }
+        None => WAKE.wait_while(signal, |s| !s.wake).unwrap(),
+    };
+    std::mem::take(&mut *signal).session_changed
+}
+
+/// Start the one worker of this process. It sleeps until there is a token or an enrolment.
+pub fn start() {
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
+        std::thread::spawn(|| {
+            let started = Instant::now();
+            let mut worker = Worker::default();
+            let mut session_changed = false;
+            loop {
+                let timeout = worker.step(&mut Device, started.elapsed(), session_changed);
+                session_changed = wait(timeout);
+            }
+        });
+    });
+}
+
+struct Device;
+
+impl Env for Device {
+    fn load(&self) -> State {
+        read_state()
+    }
+
+    fn update(&mut self, change: &mut dyn FnMut(&mut State)) -> bool {
+        update_state(change)
+    }
+
+    fn device_id(&self) -> Option<String> {
+        let id = Config::get_id();
+        (Config::get_key_confirmed() && !id.is_empty()).then_some(id)
+    }
+
+    fn random(&mut self, len: usize) -> String {
+        // 62-char alphabet; reject bytes >= 248 (62*4) so the modulo is unbiased.
+        const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        let mut out = String::with_capacity(len);
+        let mut buf = [0u8; 32];
+        while out.len() < len {
+            OsRng.fill_bytes(&mut buf);
+            let usable = buf.iter().filter(|b| **b < 248).take(len - out.len());
+            out.extend(usable.map(|b| CHARS[(b % 62) as usize] as char));
+        }
+        out
+    }
+
+    fn jitter(&mut self, max: Duration) -> Duration {
+        Duration::from_millis(OsRng.next_u64() % (max.as_millis() as u64 + 1))
+    }
+
+    fn post(&mut self, call: Call, bearer: &str, body: &[(&str, &str)]) -> Reply {
+        match send(call, bearer, body) {
+            Ok(reply) => {
+                if reply.status != 200 {
+                    log::warn!("eHubt {call:?}: status {}", reply.status);
+                } else if call != Call::Check {
+                    log::info!("eHubt {call:?}: done");
+                }
+                reply
+            }
+            Err(err) => {
+                log::warn!("eHubt {call:?} failed: {err}");
+                Reply::default()
+            }
+        }
+    }
+
+    fn session_active(&self) -> bool {
+        !crate::server::AUTHED_CONNS.lock().unwrap().is_empty()
+    }
+
+    fn set_password(&mut self, password: &str) -> bool {
+        crate::trusted_devices::config::set_password(password).unwrap_or_else(|err| {
+            log::error!("eHubt: could not change the permanent password: {err}");
+            false
+        })
+    }
+
+    fn password_fingerprint(&self) -> Option<String> {
+        let (storage, salt) = Config::get_local_permanent_password_storage_and_salt();
+        if storage.is_empty() {
+            return None;
+        }
+        let mut material = match decode_permanent_password_h1_from_storage(&storage) {
+            Some(h1) => h1.to_vec(),
+            None => storage.into_bytes(),
+        };
+        material.extend_from_slice(salt.as_bytes());
+        Some(crate::encode64(sha256::hash(&material).0))
+    }
+
+    fn password_change_disabled(&self) -> bool {
+        Config::is_disable_change_permanent_password()
+    }
+
+    fn end_unattended(&mut self) {
+        config::OVERWRITE_SETTINGS
+            .write()
+            .unwrap()
+            .remove(keys::OPTION_APPROVE_MODE);
+        let conns = crate::server::AUTHED_CONNS
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c.conn_id)
+            .collect();
+        crate::hbbs_http::sync::disconnect(conns);
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn send(call: Call, bearer: &str, body: &[(&str, &str)]) -> ResultType<Reply> {
+    let path = match call {
+        Call::Enroll => "enroll",
+        Call::Check => "device/check",
+        Call::Rotate => "device/rotate",
+        Call::ResetDone => "device/reset-done",
+    };
+    let url = format!("{API_URL}/{path}");
+    let body: HashMap<_, _> = body.iter().copied().collect();
+    // Validates the certificate and never falls back to an unverified connection: this request
+    // carries a credential, so a TLS failure must fail it.
+    let response = crate::hbbs_http::create_http_client_async_with_url_strict(&url)
+        .await?
+        .post(&url)
+        .header("Authorization", format!("Bearer {bearer}"))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .timeout(REQUEST_TIMEOUT)
+        .body(serde_json::to_string(&body)?)
+        .send()
+        .await?;
+    // A login or maintenance page reached through a redirect also answers 200, and that must not
+    // count as "password stored".
+    if response.url().as_str() != url {
+        bail!("unexpected redirect");
+    }
+    let status = response.status().as_u16();
+    let json: serde_json::Value =
+        serde_json::from_slice(&response.bytes().await?).unwrap_or_default();
+    Ok(Reply {
+        status,
+        action: json["action"].as_str().unwrap_or_default().to_owned(),
+        poll_seconds: json["poll_seconds"].as_u64().unwrap_or_default(),
+    })
+}
+
+/// Uninstall: remove the access eHubt set up from the service's stopped configuration. Only
+/// `managed` stays, so a later install cannot import an older password from a user profile. A
+/// device that was never enrolled keeps its own password.
+#[cfg(windows)]
+pub fn forget(config_dir: &std::path::Path) -> ResultType<()> {
+    let state_file = config_dir.join(state_file_name());
+    if !state_file.exists() {
+        return Ok(());
+    }
+    let managed = State::from_map(&load_path(state_file.clone())).managed;
+    if managed {
+        let file = config_dir.join(format!("{}.toml", crate::get_app_name()));
+        let config: Config = load_path(file.clone());
+        if !config.is_empty() {
+            let mut config = serde_json::to_value(config)?;
+            config["password"] = "".into();
+            store_path(file, serde_json::from_value::<Config>(config)?)?;
+        }
+    }
+    let left = State {
+        managed,
+        ..Default::default()
+    };
+    store_path(state_file, left.to_map())
+}

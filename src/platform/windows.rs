@@ -1885,17 +1885,21 @@ fn get_uninstall(kill_self: bool, uninstall_printer: bool) -> ResultType<String>
 
     let mut uninstall_cert_cmd = "".to_string();
     let mut uninstall_printer_cmd = "".to_string();
+    let mut ehubt_forget_cmd = "".to_string();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_path) = exe.to_str() {
             uninstall_cert_cmd = format!("\"{}\" --uninstall-cert", exe_path);
             if uninstall_printer {
                 uninstall_printer_cmd = format!("\"{}\" --uninstall-remote-printer", &exe_path);
+                // Like the printer, only on a real uninstall: an upgrade also comes through here.
+                ehubt_forget_cmd = format!("\"{}\" --ehubt-forget", &exe_path);
             }
         }
     }
     Ok(format!(
         "
     {before_uninstall}
+    {ehubt_forget_cmd}
     {uninstall_printer_cmd}
     {uninstall_cert_cmd}
     reg delete {subkey} /f
@@ -1929,8 +1933,24 @@ pub fn uninstall_me(kill_self: bool) -> ResultType<()> {
                 log::warn!("Failed to revoke local trust; continuing removal: {error:#}");
             }
         }
+        // The copy just synchronized holds the password eHubt set. The service's own copy is
+        // removed by the elevated script, once it has stopped.
+        if matches!(ipc::get_config("ehubt-managed"), Ok(Some(managed)) if managed == "Y") {
+            allow_err!(crate::trusted_devices::config::set_password(""));
+        }
     }
     run_cmds(get_uninstall(kill_self, true)?, true, "uninstall")
+}
+
+/// Runs elevated from the uninstall script. The service, running as SYSTEM, keeps its
+/// configuration in the LocalService profile (see `patch` in hbb_common's config).
+pub fn forget_ehubt_enrolment() -> ResultType<()> {
+    let config_dir =
+        installer_shell::get_known_folder(&windows::Win32::UI::Shell::FOLDERID_Windows)?
+            .join("ServiceProfiles\\LocalService\\AppData\\Roaming")
+            .join(crate::get_app_name())
+            .join("config");
+    crate::hbbs_http::ehubt_enrol::forget(&config_dir)
 }
 
 fn write_vbs(cmds: String, tip: &str) -> ResultType<PathBuf> {

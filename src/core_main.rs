@@ -350,6 +350,9 @@ pub fn core_main() -> Option<CoreMainAction> {
                     log::info!("Remote printer uninstalled");
                 }
                 return None;
+            } else if args[0] == "--ehubt-forget" {
+                hbb_common::allow_err!(platform::forget_ehubt_enrolment());
+                return None;
             }
         }
         #[cfg(target_os = "macos")]
@@ -770,6 +773,8 @@ fn import_config(path: &str) {
     }
     if get_modified_time(&path) > get_modified_time(&Config::file())
         && get_modified_time(&path) < get_exe_time()
+        // A password eHubt replaced or removed must not come back from a user's older copy.
+        && !crate::hbbs_http::ehubt_enrol::is_managed()
     {
         if store_path(Config::file(), config).is_err() {
             log::info!("config written");

@@ -35,6 +35,31 @@ env:
   APP_EXE: "eHubtSupport"
 
 jobs:
+  # The enrolment, rotation and reset logic uses only the standard library, so it is tested on
+  # its own in seconds before the long build starts.
+  test-ehubt-state:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: "rustfmt"
+
+      - name: Test the eHubt state logic
+        run: |
+          rustc --edition 2021 --test src/hbbs_http/ehubt_enrol/state.rs -o "$RUNNER_TEMP/state-tests"
+          "$RUNNER_TEMP/state-tests"
+
+      - name: Check formatting
+        if: always()
+        run: rustfmt --edition 2021 --check src/hbbs_http/ehubt_enrol/client.rs src/hbbs_http/ehubt_enrol/state.rs
+
   generate-bridge:
     uses: ./.github/workflows/bridge.yml
 
@@ -48,7 +73,7 @@ jobs:
       target_version: Windows10
 
   build-windows:
-    needs: [generate-bridge, build-topmost-window]
+    needs: [test-ehubt-state, generate-bridge, build-topmost-window]
     runs-on: windows-2022
     permissions:
       contents: read
