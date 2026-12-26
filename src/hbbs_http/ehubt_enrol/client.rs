@@ -41,11 +41,7 @@ fn load_state() -> State {
 }
 
 fn read_state() -> State {
-    STATE
-        .lock()
-        .unwrap()
-        .get_or_insert_with(load_state)
-        .clone()
+    STATE.lock().unwrap().get_or_insert_with(load_state).clone()
 }
 
 fn update_state(change: &mut dyn FnMut(&mut State)) -> bool {
@@ -222,13 +218,9 @@ impl Env for Device {
             .write()
             .unwrap()
             .remove(keys::OPTION_APPROVE_MODE);
-        let conns = crate::server::AUTHED_CONNS
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|c| c.conn_id)
-            .collect();
-        crate::hbbs_http::sync::disconnect(conns);
+        // Not only the authenticated ones: a peer that has passed the password check may still be
+        // waiting for its two-factor code.
+        crate::hbbs_http::sync::disconnect(crate::Connection::alive_conns());
     }
 }
 

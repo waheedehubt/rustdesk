@@ -105,7 +105,7 @@ pub trait Env {
     /// None when the device has no permanent password of its own.
     fn password_fingerprint(&self) -> Option<String>;
     fn password_change_disabled(&self) -> bool;
-    /// Close every session and stop forcing password-only approval.
+    /// Close every connection and stop forcing password-only approval.
     fn end_unattended(&mut self);
 }
 
@@ -270,7 +270,10 @@ impl Worker {
     /// True if eHubt asks for a reset.
     fn check(&mut self, env: &mut dyn Env, state: &State, now: Duration) -> bool {
         let reply = match env.device_id() {
-            Some(id) => env.post(Call::Check, &state.device_key, &[("device_id", id.as_str())]),
+            Some(id) => {
+                let body = [("device_id", id.as_str())];
+                env.post(Call::Check, &state.device_key, &body)
+            }
             None => Reply::default(),
         };
         self.next_check = now
