@@ -2507,6 +2507,24 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
 }
 
 pub fn load_custom_client() {
+    // Windows fleet clients run unattended on machines that may carry a stale
+    // RustDesk2.toml (a prior install's rendezvous_server beats the compiled
+    // default), so pin the eHubt server/key/API as unchangeable overrides. This
+    // also stops the misleading "set up your own server" tip, which keys off an
+    // empty custom-rendezvous-server option rather than the compiled constant.
+    #[cfg(windows)]
+    {
+        let mut overwrite = config::OVERWRITE_SETTINGS.write().unwrap();
+        overwrite.insert(
+            keys::OPTION_CUSTOM_RENDEZVOUS_SERVER.to_owned(),
+            config::RENDEZVOUS_SERVERS[0].to_owned(),
+        );
+        overwrite.insert(keys::OPTION_KEY.to_owned(), config::RS_PUB_KEY.to_owned());
+        overwrite.insert(
+            keys::OPTION_API_SERVER.to_owned(),
+            "https://remote.pkchip.com".to_owned(),
+        );
+    }
     #[cfg(debug_assertions)]
     if let Ok(data) = std::fs::read_to_string("./custom.txt") {
         read_custom_client(data.trim());
