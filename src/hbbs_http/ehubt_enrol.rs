@@ -43,6 +43,23 @@ pub fn is_enrolled() -> bool {
     LocalConfig::get_option(ENROLLED_FLAG) == "Y"
 }
 
+/// Store a per-install enrolment token (forwarded from the CLI over service IPC) and
+/// start the worker. No-op on non-fleet platforms. Ignored once the device is enrolled,
+/// so a later token cannot re-enrol it or leave an unused secret on disk.
+pub fn receive_token(token: String) {
+    #[cfg(any(windows, target_os = "android"))]
+    {
+        if is_enrolled() {
+            log::warn!("Ignoring enrolment token: device already enrolled");
+            return;
+        }
+        LocalConfig::set_option(ENROL_TOKEN_OPTION.to_owned(), token);
+        start();
+    }
+    #[cfg(not(any(windows, target_os = "android")))]
+    let _ = token;
+}
+
 /// Start the enrolment worker. No-op on non-fleet platforms, when already
 /// enrolled, when no per-install enrolment token is present, or if already running.
 pub fn start() {

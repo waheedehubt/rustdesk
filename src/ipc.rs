@@ -1071,11 +1071,12 @@ async fn handle(data: Data, stream: &mut Connection) {
                 } else if name == "unlock-pin" {
                     Config::set_unlock_pin(&value);
                 } else if name == "ehubt-enrolment-token" {
-                    // eHubt fleet enrolment: the service owns its config store, so the token
-                    // forwarded from the elevated CLI is written here (correct security context)
-                    // and the enrolment worker is (re)started at once -- no service restart needed.
-                    config::LocalConfig::set_option(name.clone(), value);
-                    crate::hbbs_http::ehubt_enrol::start();
+                    // eHubt fleet enrolment. This write reaches handle() only after the main-IPC
+                    // accept-time check (authorize_windows_main_ipc_connection), the same gate the
+                    // permanent-password write above relies on. Thin hook: the service stores the
+                    // forwarded token in its own config and starts the worker, and the policy
+                    // (ignore once enrolled) lives in ehubt_enrol.
+                    crate::hbbs_http::ehubt_enrol::receive_token(value);
                 } else {
                     return;
                 }
