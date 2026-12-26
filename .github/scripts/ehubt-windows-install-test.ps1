@@ -1,0 +1,118 @@
+# Installs, upgrades and uninstalls the real installer, and checks what happens to the access
+# eHubt set up. Run it only on a throwaway machine.
+param([Parameter(Mandatory)][string]$Installer)
+$ErrorActionPreference = 'Stop'
+
+$app = 'eHubtSupport'
+$exe = "C:\Program Files\$app\$app.exe"
+$serviceDir = "C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\$app\config"
+$userConfig = "$env:APPDATA\$app\config\$app.toml"
+$config = "$serviceDir\$app.toml"
+$state = "$serviceDir\${app}_ehubt.toml"
+
+function Wait-Until([string]$what, [int]$seconds, [scriptblock]$check) {
+  $end = (Get-Date).AddSeconds($seconds)
+  while (-not (& $check)) {
+    if ((Get-Date) -gt $end) { throw "Timed out waiting for: $what" }
+    Start-Sleep -Seconds 1
+  }
+  Write-Host "  ok: $what"
+}
+
+function Assert([string]$what, [bool]$ok) {
+  if (-not $ok) { throw "FAILED: $what" }
+  Write-Host "  ok: $what"
+}
+
+function Test-Server {
+  [bool](Get-CimInstance Win32_Process -Filter "Name='$app.exe'" | Where-Object CommandLine -match '--server')
+}
+
+function Get-StoredPassword([string]$file) {
+  if (-not (Test-Path $file)) { return '' }
+  if ((Get-Content $file -Raw) -match "(?m)^password = ['`"](.*?)['`"]\s*$") { return $Matches[1] }
+  return ''
+}
+
+function Install-App {
+  $process = Start-Process $Installer -ArgumentList '--silent-install' -PassThru
+  if (-not $process.WaitForExit(240000)) { throw 'The installer did not finish' }
+  Wait-Until 'installed and running' 90 { (Test-Path $exe) -and (Test-Server) }
+}
+
+function Stop-App {
+  Stop-Service $app -ErrorAction SilentlyContinue
+  Get-Process $app -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+  Wait-Until 'stopped' 30 { -not (Get-Process $app -ErrorAction SilentlyContinue) }
+}
+
+function Set-Password {
+  # The server may still be opening its IPC channel.
+  Wait-Until 'password set' 60 {
+    & $exe --password 'CiOnly-NotARealPassword-1' | Out-Null
+    [bool](Get-StoredPassword $config)
+  }
+}
+
+# An older copy in the user's profile, newer on disk than the service's and without a password: an
+# upgrade normally imports it.
+function Set-OldUserCopy {
+  New-Item -ItemType Directory -Force (Split-Path $userConfig) | Out-Null
+  (Get-Content $config -Raw) -replace '(?m)^password = .*$', "password = ''" | Set-Content $userConfig -NoNewline
+  (Get-Item $config).LastWriteTime = (Get-Date).AddDays(-1)
+}
+
+function Uninstall-App {
+  & $exe --uninstall | Out-Null
+  Wait-Until 'uninstalled' 120 { -not (Test-Path $exe) }
+  Wait-Until 'service removed' 30 { -not (Get-Service $app -ErrorAction SilentlyContinue) }
+}
+
+# Nothing here may reach, or register a device with, the real servers.
+Add-Content "$env:windir\System32\drivers\etc\hosts" "`r`n127.0.0.1 app.ehubt.io`r`n127.0.0.1 remote.pkchip.com"
+
+try {
+  Write-Host 'A PC that was never enrolled'
+  Install-App
+  Set-Password
+  Uninstall-App
+  Assert 'uninstall leaves its own password alone' ([bool](Get-StoredPassword $config))
+  Assert 'uninstall leaves no eHubt file' (-not (Test-Path $state))
+
+  Write-Host 'An enrolled PC: upgrade'
+  Install-App
+  Set-Password
+  Stop-App
+  $key = 'CiOnlyNotARealKey' + ('0' * 31)
+  "device-key = `"$key`"`nenrolled = `"Y`"`nmanaged = `"Y`"`n" | Set-Content $state -NoNewline
+  Set-OldUserCopy
+  Install-App
+  $after = Get-Content $state -Raw
+  Assert 'upgrade keeps the enrolment and its key' ($after.Contains($key) -and $after -match '(?m)^enrolled')
+  Assert 'upgrade keeps the password, not the older user copy' ([bool](Get-StoredPassword $config))
+  $owner = { param($file) (Get-Acl $file).Sddl }
+  Assert 'the key file has the permissions of the password file' ((& $owner $state) -eq (& $owner $config))
+
+  Write-Host 'An enrolled PC: uninstall'
+  Uninstall-App
+  $after = Get-Content $state -Raw
+  Assert 'uninstall removes the key and the enrolment' ($after -notmatch 'device-key|enrolled|token|fingerprint')
+  Assert 'uninstall leaves only the marker' ($after.Trim() -match "^managed = ['`"]Y['`"]$")
+  Assert 'uninstall removes the password' (-not (Get-StoredPassword $config))
+  Assert 'uninstall removes the password from the user profile' (-not (Get-StoredPassword $userConfig))
+
+  Write-Host 'Installed again'
+  Install-App
+  Assert 'the password does not come back' (-not (Get-StoredPassword $config))
+}
+catch {
+  Write-Host "::error::$_"
+  Write-Host "$($_.ScriptStackTrace)"
+  Get-Service $app -ErrorAction SilentlyContinue | Format-List Name, Status | Out-Host
+  Get-CimInstance Win32_Process -Filter "Name='$app.exe'" | Select-Object ProcessId, SessionId, CommandLine | Format-List | Out-Host
+  Get-ChildItem $serviceDir -ErrorAction SilentlyContinue | Format-Table Name, Length, LastWriteTime | Out-Host
+  Get-ChildItem "$serviceDir\..\log", "$env:APPDATA\$app\log" -Recurse -File -ErrorAction SilentlyContinue |
+    Where-Object FullName -notmatch 'hwcodec|amyuni' |
+    ForEach-Object { Write-Host "== $($_.FullName)"; Get-Content $_.FullName -Tail 30 | Out-Host }
+  exit 1
+}

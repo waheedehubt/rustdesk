@@ -234,11 +234,32 @@ jobs:
           path: ./output
           if-no-files-found: error
 
+  # Installs, upgrades and uninstalls the built installer on a throwaway machine, with eHubt and
+  # the remote server blocked, and checks what happens to the access eHubt set up.
+  test-install:
+    needs: [build-windows]
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Download installer artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ehubt-support-windows
+          path: ./output
+
+      - name: Install, upgrade and uninstall
+        run: ./.github/scripts/ehubt-windows-install-test.ps1 -Installer (Get-Item output/*-install.exe).FullName
+
   # Isolated publish job: downloads the already-built installer artifact and publishes it to the
   # release. Kept separate from build-windows so the contents: write token is never present during
   # the compile steps, which run third-party build code (supply-chain hardening).
   publish-release:
-    needs: [build-windows]
+    needs: [build-windows, test-install]
     # Publish ONLY on a deliberate manual run with publish=true. A branch push (or a dispatch
     # with publish unchecked) runs build-windows for validation but skips this job, so a
     # compile/build check never replaces the live public download. Both conditions must hold:

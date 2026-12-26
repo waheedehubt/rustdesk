@@ -213,14 +213,17 @@ impl Env for Device {
         Config::is_disable_change_permanent_password()
     }
 
+    fn close_connections(&mut self) {
+        // Not only the authenticated ones: a peer that has passed the password check may still be
+        // waiting for its two-factor code.
+        crate::hbbs_http::sync::disconnect(crate::Connection::alive_conns());
+    }
+
     fn end_unattended(&mut self) {
         config::OVERWRITE_SETTINGS
             .write()
             .unwrap()
             .remove(keys::OPTION_APPROVE_MODE);
-        // Not only the authenticated ones: a peer that has passed the password check may still be
-        // waiting for its two-factor code.
-        crate::hbbs_http::sync::disconnect(crate::Connection::alive_conns());
     }
 }
 
@@ -257,6 +260,7 @@ async fn send(call: Call, bearer: &str, body: &[(&str, &str)]) -> ResultType<Rep
     Ok(Reply {
         status,
         action: json["action"].as_str().unwrap_or_default().to_owned(),
+        close_sessions: json["close_sessions"].as_bool().unwrap_or_default(),
         poll_seconds: json["poll_seconds"].as_u64().unwrap_or_default(),
     })
 }
