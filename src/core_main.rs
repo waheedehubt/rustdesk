@@ -454,9 +454,20 @@ pub fn core_main() -> Option<CoreMainAction> {
                 if std::io::stdin().read_to_string(&mut token).is_ok()
                     && !token.trim().is_empty()
                 {
-                    match crate::ipc::set_enrolment_token(token.trim().to_owned()) {
-                        Ok(()) => println!("Enrolment token sent to service."),
-                        Err(err) => println!("{err}"),
+                    let token = token.trim();
+                    // The token becomes an HTTP Authorization header value; reject control
+                    // characters (e.g. an embedded newline) rather than forwarding a token
+                    // that would wedge the worker on every send.
+                    if token.chars().any(|c| c.is_control()) {
+                        println!("Enrolment token contains invalid characters.");
+                    } else {
+                        match crate::ipc::set_enrolment_token(token.to_owned()) {
+                            Ok(true) => println!("Enrolment token accepted by service."),
+                            Ok(false) => println!(
+                                "Service ignored the token (already enrolled, or no response)."
+                            ),
+                            Err(err) => println!("{err}"),
+                        }
                     }
                 } else {
                     println!("Provide the token on stdin, e.g. with the service running: echo <token> | <exe> --set-enrolment-token");

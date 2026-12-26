@@ -1076,7 +1076,11 @@ async fn handle(data: Data, stream: &mut Connection) {
                     // permanent-password write above relies on. Thin hook: the service stores the
                     // forwarded token in its own config and starts the worker, and the policy
                     // (ignore once enrolled) lives in ehubt_enrol.
-                    crate::hbbs_http::ehubt_enrol::receive_token(value);
+                    updated = crate::hbbs_http::ehubt_enrol::receive_token(value);
+                    // ACK accepted-vs-ignored (e.g. already enrolled) so the installer CLI can
+                    // tell the two apart, without echoing the token back.
+                    let ack = if updated { "Y" } else { "N" }.to_owned();
+                    allow_err!(stream.send(&Data::Config((name.clone(), Some(ack)))).await);
                 } else {
                     return;
                 }
@@ -1865,13 +1869,20 @@ pub async fn set_permanent_password_with_ack(v: String) -> ResultType<bool> {
 
 // Forward the eHubt enrolment token to the running service over the privileged IPC channel.
 // The service stores it in its own config and starts the enrolment worker; the token is never
-// echoed back, and is passed in memory rather than on the command line.
+// echoed back, and is passed in memory rather than on the command line. Returns true if the
+// service accepted the token, false if it ignored it (e.g. the device is already enrolled) or
+// sent no ACK, so the installer CLI can report which happened.
 #[tokio::main(flavor = "current_thread")]
-pub async fn set_enrolment_token(v: String) -> ResultType<()> {
+pub async fn set_enrolment_token(v: String) -> ResultType<bool> {
     let ms_timeout = 1_000;
     let mut c = connect(ms_timeout, "").await?;
     c.send_config("ehubt-enrolment-token", v).await?;
-    Ok(())
+    if let Some(Data::Config((name2, Some(ack)))) = c.next_timeout(ms_timeout).await? {
+        if name2 == "ehubt-enrolment-token" {
+            return Ok(ack.trim() == "Y");
+        }
+    }
+    Ok(false)
 }
 
 async fn set_permanent_password_with_ack_async(v: String) -> ResultType<bool> {

@@ -45,19 +45,25 @@ pub fn is_enrolled() -> bool {
 
 /// Store a per-install enrolment token (forwarded from the CLI over service IPC) and
 /// start the worker. No-op on non-fleet platforms. Ignored once the device is enrolled,
-/// so a later token cannot re-enrol it or leave an unused secret on disk.
-pub fn receive_token(token: String) {
+/// so a later token cannot re-enrol it or leave an unused secret on disk. Returns true
+/// if the token was accepted (stored + worker started), false if ignored, so the caller
+/// can ACK accepted-vs-ignored without echoing the token.
+pub fn receive_token(token: String) -> bool {
     #[cfg(any(windows, target_os = "android"))]
     {
         if is_enrolled() {
             log::warn!("Ignoring enrolment token: device already enrolled");
-            return;
+            return false;
         }
         LocalConfig::set_option(ENROL_TOKEN_OPTION.to_owned(), token);
         start();
+        true
     }
     #[cfg(not(any(windows, target_os = "android")))]
-    let _ = token;
+    {
+        let _ = token;
+        false
+    }
 }
 
 /// Start the enrolment worker. No-op on non-fleet platforms, when already
@@ -75,10 +81,18 @@ pub fn start() {
             return;
         }
         // Clear the flag when the worker exits so a fresh token (e.g. re-sent after a
-        // 401) can start it again, while a concurrent start() is still refused.
+        // 401) can start it again, while a concurrent start() is still refused. A Drop
+        // guard resets it even if the worker thread panics, so a one-off failure cannot
+        // wedge enrolment for the rest of the process lifetime.
         std::thread::spawn(|| {
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    WORKER_STARTED.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let _reset = Reset;
             enrol_worker();
-            WORKER_STARTED.store(false, std::sync::atomic::Ordering::SeqCst);
         });
     }
 }
@@ -113,6 +127,14 @@ async fn try_enrol_once() -> EnrolOutcome {
     let token = LocalConfig::get_option(ENROL_TOKEN_OPTION);
     let token = token.trim();
     if token.is_empty() {
+        return EnrolOutcome::Stop;
+    }
+    // A static admin policy, not a transient fault: if permanent-password change is
+    // disabled we could never persist the credential locally, so stop instead of POSTing
+    // (and thereby storing server-side) a fresh password on every retry. The token is
+    // left in place so a later policy change + restart can still enrol.
+    if Config::is_disable_change_permanent_password() {
+        log::error!("eHubt enrolment: permanent password change is disabled; not enrolling");
         return EnrolOutcome::Stop;
     }
     // Bind the reported password to the server-confirmed id, so eHubt keys it by

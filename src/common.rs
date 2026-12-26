@@ -2531,6 +2531,8 @@ pub fn load_custom_client() {
     // permanent password, so only a device actually enrolled with eHubt goes
     // unattended -- a stray permanent password from some other source does not flip
     // approve mode, and a not-yet-enrolled device keeps its default behaviour.
+    // Evaluated here at startup; a device that enrols mid-session gets the pin at the
+    // next service restart, which is fail-safe (it only hardens, never loosens).
     #[cfg(any(windows, target_os = "android"))]
     if crate::hbbs_http::ehubt_enrol::is_enrolled() && config::Config::has_permanent_password() {
         config::OVERWRITE_SETTINGS
