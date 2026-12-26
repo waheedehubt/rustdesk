@@ -1,15 +1,16 @@
 name: eHubt Support Windows build
 
 # Builds the self-extracting Windows installer (x64), adapted from the
-# "build-for-windows-flutter" job in flutter-build.yml. The result is a workflow
-# artifact only; nothing is published as a release.
+# "build-for-windows-flutter" job in flutter-build.yml. The installer is uploaded as a workflow
+# artifact and published to the "ehubt-windows" prerelease for a stable public download URL.
 on:
   workflow_dispatch:
   push:
     branches: [ehubt-windows]
 
+# contents: write is required by the release-publishing step at the end of build-windows.
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: ehubt-windows-${{ github.ref }}
@@ -194,3 +195,19 @@ jobs:
           name: ehubt-support-windows
           path: ./output
           if-no-files-found: error
+
+      # Publish to a fixed prerelease tag so the installer always has a stable, public download URL
+      # (same mechanism as the Android APK release in ehubt-android.yml).
+      - name: Publish installer to release
+        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
+        with:
+          prerelease: true
+          tag_name: ehubt-windows
+          name: eHubt Support (Windows)
+          body: |
+            Unsigned self-extracting Windows installer for the eHubt Remote fleet.
+            Deploy unattended with: `eHubtSupport-${{ env.VERSION }}-x64-install.exe --silent-install`
+            (Unsigned: Windows SmartScreen shows "unknown publisher" on first interactive run.)
+          files: |
+            ./output/eHubtSupport-${{ env.VERSION }}-x64-install.exe
+            ./output/SHA256SUMS.txt
