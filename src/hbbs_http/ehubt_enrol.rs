@@ -160,10 +160,12 @@ async fn try_enrol_once() -> EnrolOutcome {
                     EnrolOutcome::Retry
                 }
             }
-            401 => {
-                // Invalid/expired token will never become valid: stop and drop it.
+            status @ (401 | 409) => {
+                // 401: invalid / expired / spent / revoked enrolment token.
+                // 409: device already enrolled server-side, needs an admin reset.
+                // Neither becomes valid by retrying, so drop the token and stop.
                 LocalConfig::set_option(ENROL_TOKEN_OPTION.to_owned(), "".to_owned());
-                log::error!("eHubt enrolment rejected (401): invalid or expired enrolment token");
+                log::error!("eHubt enrolment rejected (status {status}): terminal, dropping token");
                 EnrolOutcome::Stop
             }
             status => {
