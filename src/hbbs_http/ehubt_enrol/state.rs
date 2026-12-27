@@ -1828,7 +1828,8 @@ mod tests {
         device.open_session();
         device.run(5);
         revoke(&mut device);
-        device.run(55);
+        // Up to the second of the check that closes it.
+        device.run(54);
         assert_eq!(device.env.sessions, 0);
         device.env.server.calls.clear();
         device.run(7);
