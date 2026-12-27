@@ -155,3 +155,5 @@ catch {
     ForEach-Object { Write-Host "== $($_.FullName)"; Get-Content $_.FullName -Tail 30 | Out-Host }
   exit 1
 }
+# The uninstall also ends the process that started it, which leaves its exit code behind.
+exit 0
