@@ -69,6 +69,14 @@ function Set-UserCopyWithPassword([string]$content) {
   Assert 'the user copy holds a password' ([bool](Get-StoredPassword $userConfig))
 }
 
+# The app writes the state file itself. With eHubt blocked the token goes nowhere.
+function Send-Token {
+  Wait-Until 'token taken' 60 {
+    'CiOnlyNotARealToken' | & $exe --set-enrolment-token | Out-Null
+    Test-Path $state
+  }
+}
+
 function Uninstall-App {
   & $exe --uninstall | Out-Null
   Wait-Until 'uninstalled' 120 { -not (Test-Path $exe) }
@@ -88,6 +96,12 @@ try {
   # Without this the checks on an enrolled PC below would prove nothing.
   Assert 'an upgrade does take over the older user copy here' (-not (Get-StoredPassword $config))
   Set-Password
+  # What losing power can leave.
+  New-Item -ItemType File $state | Out-Null
+  'CiOnlyNotARealToken' | & $exe --set-enrolment-token | Out-Null
+  Assert 'an empty eHubt file is not taken for a new PC' ((Get-Item $state).Length -eq 0)
+  Remove-Item $state
+  Send-Token
   Uninstall-App
   Assert 'uninstall leaves its own password alone' ([bool](Get-StoredPassword $config))
   Assert 'and the one in the user profile' ([bool](Get-StoredPassword $userConfig))
@@ -96,11 +110,7 @@ try {
   Write-Host 'An enrolled PC: upgrade'
   Install-App
   Set-Password
-  # The app writes this one itself. With eHubt blocked the token goes nowhere.
-  Wait-Until 'token taken' 60 {
-    'CiOnlyNotARealToken' | & $exe --set-enrolment-token | Out-Null
-    Test-Path $state
-  }
+  Send-Token
   $owner = { param($file) (Get-Acl $file).Sddl }
   Assert 'the key file has the permissions of the password file' ((& $owner $state) -eq (& $owner $config))
   Stop-App

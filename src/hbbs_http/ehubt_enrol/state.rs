@@ -264,9 +264,7 @@ impl Worker {
         let set = env.set_password(password);
         // After the change, so nobody can come back with the old one, but also if it failed: they
         // have lost their access either way.
-        if close {
-            close_all(env);
-        }
+        let left = close && !close_all(env);
         if !set {
             return false;
         }
@@ -283,16 +281,22 @@ impl Worker {
             s.enrolled = true;
             s.fingerprint = fingerprint.clone();
             s.applied = applied.clone();
-            s.rotate_pending = false;
-            s.close_sessions = false;
+            s.rotate_pending = left;
+            s.close_sessions = left;
         });
         if saved {
             self.password = None;
             self.enrol_password = None;
-            self.rotate = false;
-            self.close = false;
-            self.failures = 0;
+            self.rotate = left;
+            self.close = left;
             self.refusals = 0;
+            // After a new enrolment eHubt does not ask again to close whoever is left, so rotate
+            // once more: that closes them too.
+            if left {
+                self.next_rotate = now + self.backoff(env);
+            } else {
+                self.failures = 0;
+            }
             // Tell eHubt soon, or it would ask again to close the sessions of whoever connects
             // next. Not while there is a connection: it could not be told then.
             self.next_check = now
@@ -1784,6 +1788,29 @@ mod tests {
         assert_eq!(device.env.sessions, 0);
         assert_eq!(device.count(Call::ResetDone), 1);
         assert!(!device.env.state.enrolled);
+    }
+
+    #[test]
+    fn enrolling_again_closes_until_nobody_is_left() {
+        for restart in [false, true] {
+            let mut device = Device::enrolled();
+            device.env.sessions = 1;
+            device.env.server.reset = true;
+            device.env.slow_to_close = CLOSE_ROUNDS + 1;
+            device.give_token("token-2");
+            device.run(1);
+            assert_eq!(device.count(Call::Enroll), 2);
+            assert!(device.env.state.enrolled && device.env.state.close_sessions);
+            assert_eq!(device.env.sessions, 1);
+            if restart {
+                device.restart();
+            }
+            device.run(60);
+            assert_eq!(device.env.sessions, 0);
+            assert!(!device.env.state.close_sessions && !device.env.state.rotate_pending);
+            assert_eq!(device.count(Call::Rotate), 1);
+            device.assert_match();
+        }
     }
 
     #[test]
