@@ -1077,11 +1077,10 @@ async fn handle(data: Data, stream: &mut Connection) {
                     // eHubt fleet enrolment. This write reaches handle() only after the main-IPC
                     // accept-time check (authorize_windows_main_ipc_connection), the same gate the
                     // permanent-password write above relies on. Thin hook: the service stores the
-                    // forwarded token in its own config and starts the worker, and the policy
-                    // (ignore once enrolled) lives in ehubt_enrol.
+                    // forwarded token in its own config and starts the worker.
                     updated = crate::hbbs_http::ehubt_enrol::receive_token(value);
-                    // ACK accepted-vs-ignored (e.g. already enrolled) so the installer CLI can
-                    // tell the two apart, without echoing the token back.
+                    // ACK whether it was saved so the installer CLI can tell, without echoing the
+                    // token back.
                     let ack = if updated { "Y" } else { "N" }.to_owned();
                     allow_err!(stream.send(&Data::Config((name.clone(), Some(ack)))).await);
                 } else {
@@ -1873,8 +1872,8 @@ pub async fn set_permanent_password_with_ack(v: String) -> ResultType<bool> {
 // Forward the eHubt enrolment token to the running service over the privileged IPC channel.
 // The service stores it in its own config and starts the enrolment worker; the token is never
 // echoed back, and is passed in memory rather than on the command line. Returns true if the
-// service accepted the token, false if it ignored it (e.g. the device is already enrolled) or
-// sent no ACK, so the installer CLI can report which happened.
+// service saved the token, false if it could not or sent no ACK, so the installer CLI can report
+// which happened.
 #[tokio::main(flavor = "current_thread")]
 pub async fn set_enrolment_token(v: String) -> ResultType<bool> {
     let ms_timeout = 1_000;

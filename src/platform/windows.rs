@@ -1916,6 +1916,10 @@ fn get_uninstall(kill_self: bool, uninstall_printer: bool) -> ResultType<String>
 }
 
 pub fn uninstall_me(kill_self: bool) -> ResultType<()> {
+    // Only the service knows. Without it a window of this user may answer instead, so anything but
+    // its clear no counts as a yes.
+    let ehubt_managed = !(is_self_service_running()
+        && matches!(ipc::get_config("ehubt-managed"), Ok(Some(managed)) if managed == "N"));
     if is_self_service_running() {
         // This CLI entry is synchronous. Portable builds reuse the retained user configuration.
         let result = tokio::runtime::Builder::new_current_thread()
@@ -1933,11 +1937,11 @@ pub fn uninstall_me(kill_self: bool) -> ResultType<()> {
                 log::warn!("Failed to revoke local trust; continuing removal: {error:#}");
             }
         }
-        // The copy just synchronized holds the password eHubt set. The service's own copy is
-        // removed by the elevated script, once it has stopped.
-        if matches!(ipc::get_config("ehubt-managed"), Ok(Some(managed)) if managed == "Y") {
-            allow_err!(crate::trusted_devices::config::set_password(""));
-        }
+    }
+    // This user's copy may hold the password eHubt set. The service's own copy is removed by the
+    // elevated script, once it has stopped.
+    if ehubt_managed {
+        allow_err!(crate::trusted_devices::config::set_password(""));
     }
     run_cmds(get_uninstall(kill_self, true)?, true, "uninstall")
 }

@@ -62,6 +62,13 @@ function Set-OldUserCopy {
   (Get-Item $config).LastWriteTime = (Get-Date).AddDays(-1)
 }
 
+# A copy from when the PC still had its password.
+function Set-UserCopyWithPassword([string]$content) {
+  $content | Set-Content $userConfig -NoNewline
+  (Get-Item $config).LastWriteTime = (Get-Date).AddDays(-1)
+  Assert 'the user copy holds a password' ([bool](Get-StoredPassword $userConfig))
+}
+
 function Uninstall-App {
   & $exe --uninstall | Out-Null
   Wait-Until 'uninstalled' 120 { -not (Test-Path $exe) }
@@ -75,6 +82,12 @@ try {
   Write-Host 'A PC that was never enrolled'
   Install-App
   Set-Password
+  Stop-App
+  Set-OldUserCopy
+  Install-App
+  # Without this the checks on an enrolled PC below would prove nothing.
+  Assert 'an upgrade does take over the older user copy here' (-not (Get-StoredPassword $config))
+  Set-Password
   Uninstall-App
   Assert 'uninstall leaves its own password alone' ([bool](Get-StoredPassword $config))
   Assert 'uninstall leaves no eHubt file' (-not (Test-Path $state))
@@ -82,16 +95,22 @@ try {
   Write-Host 'An enrolled PC: upgrade'
   Install-App
   Set-Password
+  # The app writes this one itself. With eHubt blocked the token goes nowhere.
+  Wait-Until 'token taken' 60 {
+    'CiOnlyNotARealToken' | & $exe --set-enrolment-token | Out-Null
+    Test-Path $state
+  }
+  $owner = { param($file) (Get-Acl $file).Sddl }
+  Assert 'the key file has the permissions of the password file' ((& $owner $state) -eq (& $owner $config))
   Stop-App
+  $withPassword = Get-Content $config -Raw
   $key = 'CiOnlyNotARealKey' + ('0' * 31)
-  "device-key = `"$key`"`nenrolled = `"Y`"`nmanaged = `"Y`"`n" | Set-Content $state -NoNewline
+  "device-id = `"123456789`"`ndevice-key = `"$key`"`nenrolled = `"Y`"`nmanaged = `"Y`"`n" | Set-Content $state -NoNewline
   Set-OldUserCopy
   Install-App
   $after = Get-Content $state -Raw
   Assert 'upgrade keeps the enrolment and its key' ($after.Contains($key) -and $after -match '(?m)^enrolled')
   Assert 'upgrade keeps the password, not the older user copy' ([bool](Get-StoredPassword $config))
-  $owner = { param($file) (Get-Acl $file).Sddl }
-  Assert 'the key file has the permissions of the password file' ((& $owner $state) -eq (& $owner $config))
 
   Write-Host 'An enrolled PC: uninstall'
   Uninstall-App
@@ -102,8 +121,17 @@ try {
   Assert 'uninstall removes the password from the user profile' (-not (Get-StoredPassword $userConfig))
 
   Write-Host 'Installed again'
+  Set-UserCopyWithPassword $withPassword
   Install-App
   Assert 'the password does not come back' (-not (Get-StoredPassword $config))
+
+  Write-Host 'Uninstalled while the service is stopped'
+  Set-Password
+  Stop-App
+  Set-UserCopyWithPassword $withPassword
+  Uninstall-App
+  Assert 'uninstall removes the password' (-not (Get-StoredPassword $config))
+  Assert 'uninstall removes the password from the user profile' (-not (Get-StoredPassword $userConfig))
 }
 catch {
   Write-Host "::error::$_"

@@ -1,21 +1,27 @@
 use super::state::{Call, Env, Reply, State, Worker};
 use base::config::keys;
 use hbb_common::{
+    anyhow::Context,
     bail,
-    config::{self, decode_permanent_password_h1_from_storage, load_path, store_path, Config},
-    log,
+    config::{self, decode_permanent_password_h1_from_storage, store_path, Config},
+    log, password_security,
     rand::{rngs::OsRng, RngCore},
     sodiumoxide::crypto::hash::sha256,
-    tokio, ResultType,
+    tokio, toml, ResultType,
 };
 use std::{
     collections::HashMap,
+    io::ErrorKind,
+    path::Path,
     sync::{Condvar, Mutex, Once},
     time::{Duration, Instant},
 };
 
 const API_URL: &str = "https://app.ehubt.io/api/remote-devices";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+// For everything a request needs, such as the name lookup and finding out which TLS works.
+const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct Signal {
@@ -36,17 +42,43 @@ fn state_file_name() -> String {
     format!("{}_ehubt.toml", crate::get_app_name())
 }
 
-fn load_state() -> State {
-    State::from_map(&load_path(Config::path(state_file_name())))
+/// None if there is a file that cannot be read, which does not mean "never enrolled".
+fn load_state(file: &Path) -> Option<State> {
+    match read_toml::<HashMap<String, String>>(file) {
+        Ok(map) => Some(State::from_map(&map)),
+        Err(err) => {
+            log::error!("eHubt: could not read the enrolment state: {err}");
+            None
+        }
+    }
 }
 
-fn read_state() -> State {
-    STATE.lock().unwrap().get_or_insert_with(load_state).clone()
+/// The default if there is no such file.
+fn read_toml<T: serde::de::DeserializeOwned + Default>(file: &Path) -> ResultType<T> {
+    match std::fs::read_to_string(file) {
+        // The parser's own message would quote the line, which may hold a key.
+        Ok(text) => toml::from_str(&text).ok().context("invalid file"),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(T::default()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn cached(state: &mut Option<State>) -> Option<&mut State> {
+    if state.is_none() {
+        *state = load_state(&Config::path(state_file_name()));
+    }
+    state.as_mut()
+}
+
+fn read_state() -> Option<State> {
+    cached(&mut STATE.lock().unwrap()).cloned()
 }
 
 fn update_state(change: &mut dyn FnMut(&mut State)) -> bool {
-    let mut cached = STATE.lock().unwrap();
-    let current = cached.get_or_insert_with(load_state);
+    let mut cache = STATE.lock().unwrap();
+    let Some(current) = cached(&mut cache) else {
+        return false;
+    };
     let mut state = current.clone();
     change(&mut state);
     if *current == state {
@@ -63,30 +95,20 @@ fn update_state(change: &mut dyn FnMut(&mut State)) -> bool {
 /// Whether this device has completed eHubt enrolment. Also gates unattended approve mode (see
 /// common::load_custom_client).
 pub fn is_enrolled() -> bool {
-    read_state().enrolled
+    read_state().map_or(false, |state| state.enrolled)
 }
 
 /// Whether eHubt has ever set this device's password, so that no older copy of it may come back.
 pub fn is_managed() -> bool {
-    read_state().managed
+    read_state().map_or(true, |state| state.managed)
 }
 
 /// Store a per-install enrolment token (forwarded from the CLI over service IPC) and wake the
-/// worker. False if it was ignored because the device is already enrolled, so the caller can
-/// say so without echoing the token.
+/// worker. A device that is enrolled already keeps what it has until eHubt accepts the token.
+/// False if it could not be saved.
 pub fn receive_token(token: String) -> bool {
     let token = token.trim();
-    let mut accepted = false;
-    let saved = update_state(&mut |state| {
-        accepted = !state.enrolled && !token.is_empty();
-        if accepted {
-            state.token = token.to_owned();
-        }
-    });
-    if !accepted {
-        log::warn!("Ignoring enrolment token: device already enrolled");
-        return false;
-    }
+    let saved = !token.is_empty() && update_state(&mut |state| state.token = token.to_owned());
     if saved {
         wake(false);
     }
@@ -138,7 +160,7 @@ pub fn start() {
 struct Device;
 
 impl Env for Device {
-    fn load(&self) -> State {
+    fn load(&self) -> Option<State> {
         read_state()
     }
 
@@ -189,11 +211,33 @@ impl Env for Device {
         !crate::server::AUTHED_CONNS.lock().unwrap().is_empty()
     }
 
+    fn connection_open(&self) -> bool {
+        !crate::Connection::alive_conns().is_empty()
+    }
+
     fn set_password(&mut self, password: &str) -> bool {
-        crate::trusted_devices::config::set_password(password).unwrap_or_else(|err| {
+        let set = crate::trusted_devices::config::set_password(password).unwrap_or_else(|err| {
             log::error!("eHubt: could not change the permanent password: {err}");
             false
-        })
+        });
+        // `Config` only logs a failed write, and the old password would be back after a restart.
+        if !set || password_saved() {
+            return set;
+        }
+        if password.is_empty() {
+            // Removing it again writes nothing, because it is gone from memory. A new salt does,
+            // and nothing uses that without a password. Setting a password always writes.
+            Config::set_salt(&self.random(16));
+        }
+        let saved = password_saved();
+        if !saved {
+            log::error!("eHubt: could not save the change of the permanent password");
+        }
+        saved
+    }
+
+    fn sha256(&self, text: &str) -> String {
+        hex::encode(sha256::hash(text.as_bytes()).0)
     }
 
     fn password_fingerprint(&self) -> Option<String> {
@@ -214,9 +258,23 @@ impl Env for Device {
     }
 
     fn close_connections(&mut self) {
+        // Somebody connected may have read the one-time password on the screen, or have come in
+        // with one: a lost connection can use that again for a while.
+        password_security::update_temporary_password();
+        crate::Connection::forget_recent_sessions();
         // Not only the authenticated ones: a peer that has passed the password check may still be
         // waiting for its two-factor code.
-        crate::hbbs_http::sync::disconnect(crate::Connection::alive_conns());
+        let conns = crate::Connection::alive_conns();
+        crate::hbbs_http::sync::disconnect(conns.clone());
+        // Until they have ended, eHubt cannot be told that they are out.
+        let started = Instant::now();
+        while started.elapsed() < CLOSE_TIMEOUT
+            && crate::Connection::alive_conns()
+                .iter()
+                .any(|conn| conns.contains(conn))
+        {
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     fn end_unattended(&mut self) {
@@ -227,8 +285,32 @@ impl Env for Device {
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn send(call: Call, bearer: &str, body: &[(&str, &str)]) -> ResultType<Reply> {
+/// Whether the file holds the password that is in use, or none if there is none.
+fn password_saved() -> bool {
+    #[derive(Default, serde_derive::Deserialize)]
+    #[serde(default)]
+    struct Saved {
+        password: String,
+        salt: String,
+    }
+    let (password, salt) = Config::get_local_permanent_password_storage_and_salt();
+    read_toml::<Saved>(&Config::file()).map_or(false, |saved| {
+        saved.password == password && (password.is_empty() || saved.salt == salt)
+    })
+}
+
+fn send(call: Call, bearer: &str, body: &[(&str, &str)]) -> ResultType<Reply> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let reply = runtime
+        .block_on(async { tokio::time::timeout(CALL_TIMEOUT, request(call, bearer, body)).await });
+    // Dropping it would wait for a name lookup that hangs.
+    runtime.shutdown_background();
+    reply?
+}
+
+async fn request(call: Call, bearer: &str, body: &[(&str, &str)]) -> ResultType<Reply> {
     let path = match call {
         Call::Enroll => "enroll",
         Call::Check => "device/check",
@@ -239,7 +321,7 @@ async fn send(call: Call, bearer: &str, body: &[(&str, &str)]) -> ResultType<Rep
     let body: HashMap<_, _> = body.iter().copied().collect();
     // Validates the certificate and never falls back to an unverified connection: this request
     // carries a credential, so a TLS failure must fail it.
-    let response = crate::hbbs_http::create_http_client_async_with_url_strict(&url)
+    let response = crate::hbbs_http::create_http_client_async_with_url_strict_no_redirect(&url)
         .await?
         .post(&url)
         .header("Authorization", format!("Bearer {bearer}"))
@@ -249,8 +331,7 @@ async fn send(call: Call, bearer: &str, body: &[(&str, &str)]) -> ResultType<Rep
         .body(serde_json::to_string(&body)?)
         .send()
         .await?;
-    // A login or maintenance page reached through a redirect also answers 200, and that must not
-    // count as "password stored".
+    // Only possible with the default client, which is used if the proxy settings are wrong.
     if response.url().as_str() != url {
         bail!("unexpected redirect");
     }
@@ -259,6 +340,7 @@ async fn send(call: Call, bearer: &str, body: &[(&str, &str)]) -> ResultType<Rep
         serde_json::from_slice(&response.bytes().await?).unwrap_or_default();
     Ok(Reply {
         status,
+        ok: json["ok"].as_bool().unwrap_or_default(),
         action: json["action"].as_str().unwrap_or_default().to_owned(),
         close_sessions: json["close_sessions"].as_bool().unwrap_or_default(),
         poll_seconds: json["poll_seconds"].as_u64().unwrap_or_default(),
@@ -269,15 +351,15 @@ async fn send(call: Call, bearer: &str, body: &[(&str, &str)]) -> ResultType<Rep
 /// `managed` stays, so a later install cannot import an older password from a user profile. A
 /// device that was never enrolled keeps its own password.
 #[cfg(windows)]
-pub fn forget(config_dir: &std::path::Path) -> ResultType<()> {
+pub fn forget(config_dir: &Path) -> ResultType<()> {
     let state_file = config_dir.join(state_file_name());
     if !state_file.exists() {
         return Ok(());
     }
-    let managed = State::from_map(&load_path(state_file.clone())).managed;
+    let managed = load_state(&state_file).map_or(true, |state| state.managed);
     if managed {
         let file = config_dir.join(format!("{}.toml", crate::get_app_name()));
-        let config: Config = load_path(file.clone());
+        let config: Config = config::load_path(file.clone());
         if !config.is_empty() {
             let mut config = serde_json::to_value(config)?;
             config["password"] = "".into();

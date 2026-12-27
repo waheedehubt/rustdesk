@@ -5671,6 +5671,12 @@ impl Connection {
         ALIVE_CONNS.lock().unwrap().clone()
     }
 
+    /// No lost connection may come back with the one-time password it used before.
+    #[cfg(any(windows, target_os = "android"))]
+    pub fn forget_recent_sessions() {
+        SESSIONS.lock().unwrap().clear();
+    }
+
     #[cfg(windows)]
     fn portable_check(&mut self) {
         if self.portable.is_installed || !self.is_remote() || !self.keyboard {

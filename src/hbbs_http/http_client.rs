@@ -275,6 +275,21 @@ pub async fn create_http_client_async_with_url(url: &str) -> AsyncClient {
     .await
 }
 
+/// As `create_http_client_async_with_url_strict`, for a request with a credential that must not go
+/// anywhere else.
+#[cfg(any(windows, target_os = "android"))]
+pub async fn create_http_client_async_with_url_strict_no_redirect(
+    url: &str,
+) -> ResultType<AsyncClient> {
+    // Finds out which TLS works, and remembers it.
+    create_http_client_async_with_url_strict(url).await?;
+    let proxy_conf = Config::get_socks();
+    let tls_type =
+        get_cached_tls_type(get_url_for_tls(url, &proxy_conf)).unwrap_or(TlsType::Rustls);
+    let builder = AsyncClient::builder().redirect(reqwest::redirect::Policy::none());
+    Ok(configure_http_client!(builder, tls_type, false, AsyncClient))
+}
+
 pub async fn create_http_client_async_with_url_strict(url: &str) -> ResultType<AsyncClient> {
     let parsed_url = url::Url::parse(url)?;
     if parsed_url.scheme() != "https" {

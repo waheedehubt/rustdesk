@@ -30,9 +30,15 @@ pub struct State {
     pub managed: bool,
     pub enrolled: bool,
     pub token: String,
+    /// Sent with the token; replaces `device_key` once eHubt accepts it.
+    pub new_key: String,
+    /// The id this device enrolled with, which it keeps using towards eHubt if its own changes.
+    pub device_id: String,
     pub device_key: String,
     /// Fingerprint of the last password eHubt confirmed.
     pub fingerprint: String,
+    /// SHA-256 of that password, which is random and too long to guess.
+    pub applied: String,
     pub rotate_pending: bool,
     /// Someone who knew the current password lost access: rotate without waiting for sessions,
     /// then close them.
@@ -51,8 +57,11 @@ impl State {
             managed: flag("managed"),
             enrolled: flag("enrolled"),
             token: text("token"),
+            new_key: text("new-key"),
+            device_id: text("device-id"),
             device_key: text("device-key"),
             fingerprint: text("fingerprint"),
+            applied: text("applied"),
             rotate_pending: flag("rotate-pending"),
             close_sessions: flag("close-sessions"),
             sessions_closed: flag("sessions-closed"),
@@ -76,8 +85,11 @@ impl State {
         }
         for (key, value) in [
             ("token", &self.token),
+            ("new-key", &self.new_key),
+            ("device-id", &self.device_id),
             ("device-key", &self.device_key),
             ("fingerprint", &self.fingerprint),
+            ("applied", &self.applied),
         ] {
             if !value.is_empty() {
                 map.insert(key.to_owned(), value.clone());
@@ -99,13 +111,22 @@ pub enum Call {
 #[derive(Default)]
 pub struct Reply {
     pub status: u16,
+    /// eHubt's own `ok`, which some other page answering 200 does not have.
+    pub ok: bool,
     pub action: String,
     pub close_sessions: bool,
     pub poll_seconds: u64,
 }
 
+impl Reply {
+    fn done(&self) -> bool {
+        self.status == 200 && self.ok
+    }
+}
+
 pub trait Env {
-    fn load(&self) -> State;
+    /// None if there is a saved state that cannot be read.
+    fn load(&self) -> Option<State>;
     /// Load, change and save as one step. False if the result could not be saved.
     fn update(&mut self, change: &mut dyn FnMut(&mut State)) -> bool;
     /// The device id, once the server has confirmed it.
@@ -114,11 +135,15 @@ pub trait Env {
     fn jitter(&mut self, max: Duration) -> Duration;
     fn post(&mut self, call: Call, bearer: &str, body: &[(&str, &str)]) -> Reply;
     fn session_active(&self) -> bool;
-    /// An empty password removes it.
+    /// Any connection at all, also one that is still logging in.
+    fn connection_open(&self) -> bool;
+    /// An empty password removes it. True only once it is saved as well.
     fn set_password(&mut self, password: &str) -> bool;
+    fn sha256(&self, text: &str) -> String;
     /// None when the device has no permanent password of its own.
     fn password_fingerprint(&self) -> Option<String>;
     fn password_change_disabled(&self) -> bool;
+    /// Also stops a one-time password seen during a session from opening another one.
     fn close_connections(&mut self);
     /// Stop forcing password-only approval.
     fn end_unattended(&mut self);
@@ -128,8 +153,16 @@ pub trait Env {
 pub struct Worker {
     // Reused until both sides hold it, so a retry after a lost response reports the same one.
     password: Option<String>,
+    enrol_password: Option<String>,
+    // The token `next_enrol` is about: a newer one does not wait.
+    tried_token: String,
     rotate: bool,
     close: bool,
+    // A reset is due even if that could not be saved.
+    resetting: bool,
+    // During a reset: whether the password was gone when the connections were last closed.
+    closed_without_password: Option<bool>,
+    next_enrol: Duration,
     next_check: Duration,
     next_rotate: Duration,
     failures: u32,
@@ -144,16 +177,29 @@ impl Worker {
         now: Duration,
         session_changed: bool,
     ) -> Option<Duration> {
-        let state = env.load();
-        if state.reset_pending {
-            self.reset(env)
-        } else if state.enrolled {
-            Some(self.managed(env, &state, now, session_changed))
-        } else if !state.token.is_empty() {
-            self.enrol(env, &state)
-        } else {
-            None
+        let Some(mut state) = env.load() else {
+            return Some(self.backoff(env));
+        };
+        if state.reset_pending || self.resetting {
+            return self.reset(env, &state);
         }
+        if !state.token.is_empty() && (state.token != self.tried_token || now >= self.next_enrol) {
+            self.tried_token = state.token.clone();
+            self.enrol(env, &state, now);
+            state = env.load().unwrap_or(state);
+        }
+        let enrol_in = if state.token.is_empty() {
+            None
+        } else if state.token != self.tried_token {
+            Some(Duration::ZERO)
+        } else {
+            Some(self.next_enrol.saturating_sub(now))
+        };
+        if !state.enrolled {
+            return enrol_in;
+        }
+        let wait = self.managed(env, &state, now, session_changed);
+        Some(enrol_in.map_or(wait, |enrol_in| enrol_in.min(wait)))
     }
 
     fn backoff(&mut self, env: &mut dyn Env) -> Duration {
@@ -171,59 +217,82 @@ impl Worker {
         }
     }
 
-    fn password(&mut self, env: &mut dyn Env) -> String {
-        self.password
-            .get_or_insert_with(|| env.random(PASSWORD_LEN))
-            .clone()
-    }
-
-    /// eHubt holds `password`; make this device match. False means try again.
-    fn confirm(&mut self, env: &mut dyn Env, password: &str) -> bool {
+    /// eHubt holds `password`; make this device match. False means try again. `identity` is the
+    /// id and key of a new enrolment.
+    fn confirm(
+        &mut self,
+        env: &mut dyn Env,
+        now: Duration,
+        password: &str,
+        identity: Option<(&str, &str)>,
+        close: bool,
+    ) -> bool {
         let set = env.set_password(password);
-        // After the change, so nobody can come back with the old one, but also if it failed: eHubt
-        // now counts on nobody from before still being connected.
-        if self.close {
+        // After the change, so nobody can come back with the old one, but also if it failed: they
+        // have lost their access either way.
+        if close {
             env.close_connections();
         }
         if !set {
             return false;
         }
         let fingerprint = env.password_fingerprint().unwrap_or_default();
+        let applied = env.sha256(password);
         let saved = env.update(&mut |s| {
+            if let Some((id, key)) = identity {
+                s.device_id = id.to_owned();
+                s.device_key = key.to_owned();
+                s.new_key.clear();
+                s.token.clear();
+            }
             s.managed = true;
             s.enrolled = true;
-            s.token.clear();
             s.fingerprint = fingerprint.clone();
+            s.applied = applied.clone();
             s.rotate_pending = false;
             s.close_sessions = false;
         });
         if saved {
             self.password = None;
+            self.enrol_password = None;
             self.rotate = false;
             self.close = false;
             self.failures = 0;
             self.refusals = 0;
+            // Tell eHubt straight away, or it would ask again to close the sessions of whoever
+            // connects next. Not while there is a connection: it could not be told then.
+            self.next_check = now;
+            if env.connection_open() {
+                self.next_check += Duration::from_secs(MIN_POLL);
+            }
         }
         saved
     }
 
-    fn enrol(&mut self, env: &mut dyn Env, state: &State) -> Option<Duration> {
+    /// Also for a device that is enrolled already: it keeps what it has until eHubt accepts.
+    fn enrol(&mut self, env: &mut dyn Env, state: &State, now: Duration) {
         // A static admin policy: the password could never be set here, so do not report one.
         if env.password_change_disabled() {
-            return None;
+            self.next_enrol = now + REFUSED_RETRY;
+            return;
         }
         let Some(id) = env.device_id() else {
-            return Some(self.backoff(env));
+            self.next_enrol = now + self.backoff(env);
+            return;
         };
-        let mut key = state.device_key.clone();
+        let mut key = state.new_key.clone();
         if key.is_empty() {
             key = env.random(DEVICE_KEY_LEN);
             // Never report a key that a restart would lose.
-            if !env.update(&mut |s| s.device_key = key.clone()) {
-                return Some(self.backoff(env));
+            if !env.update(&mut |s| s.new_key = key.clone()) {
+                self.next_enrol = now + self.backoff(env);
+                return;
             }
         }
-        let password = self.password(env);
+        let password = self
+            .enrol_password
+            .get_or_insert_with(|| env.random(PASSWORD_LEN))
+            .clone();
         let body = [
             ("device_id", id.as_str()),
             ("password", password.as_str()),
@@ -231,22 +300,31 @@ impl Worker {
         ];
         // If an earlier attempt was accepted and only its response was lost, eHubt accepts this
         // one too, even once the token has expired: the key is the same.
-        match env.post(Call::Enroll, &state.token, &body).status {
-            200 if self.confirm(env, &password) => Some(Duration::ZERO),
+        let reply = env.post(Call::Enroll, &state.token, &body);
+        let finished = match reply.status {
+            // Enrolling again takes the place of a reset, so it ends the open sessions too.
+            200 if reply.ok => self.confirm(
+                env,
+                now,
+                &password,
+                Some((id.as_str(), key.as_str())),
+                state.enrolled,
+            ),
             401 | 409 => {
                 // Refused for good. Keep a newer token that arrived meanwhile.
-                let mut replaced = false;
                 env.update(&mut |s| {
-                    replaced = s.token != state.token;
-                    if !replaced {
+                    if s.token == state.token {
                         s.token.clear();
                     }
                 });
-                self.password = None;
+                self.enrol_password = None;
                 self.failures = 0;
-                replaced.then_some(Duration::ZERO)
+                true
             }
-            _ => Some(self.backoff(env)),
+            _ => false,
+        };
+        if !finished {
+            self.next_enrol = now + self.backoff(env);
         }
     }
 
@@ -267,7 +345,7 @@ impl Worker {
             }
         }
         if now >= self.next_check && self.check(env, state, now) {
-            return self.start_reset(env, now);
+            return self.start_reset(env);
         }
         match env.password_fingerprint() {
             // Removed on the device itself: respect that until it is enrolled again.
@@ -293,7 +371,7 @@ impl Worker {
         }
         if self.rotate && (self.close || !env.session_active()) {
             if now >= self.next_rotate && self.rotate_now(env, state, now) {
-                return self.start_reset(env, now);
+                return self.start_reset(env);
             }
             if self.rotate {
                 return self.next_check.min(self.next_rotate).saturating_sub(now);
@@ -309,40 +387,47 @@ impl Worker {
 
     /// True if eHubt asks for a reset.
     fn check(&mut self, env: &mut dyn Env, state: &State, now: Duration) -> bool {
-        let reply = match env.device_id() {
-            Some(id) => {
-                let body = [("device_id", id.as_str())];
-                env.post(Call::Check, &state.device_key, &body)
-            }
-            None => Reply::default(),
-        };
+        let mut body = vec![("device_id", state.device_id.as_str())];
+        // Tells eHubt that everybody it gave an earlier password to is out. The connections are
+        // looked at last: one that opens after this can only have used the current password.
+        let current = env.password_fingerprint();
+        if !state.applied.is_empty()
+            && current.as_ref() == Some(&state.fingerprint)
+            && !env.connection_open()
+        {
+            body.push(("applied", state.applied.as_str()));
+        }
+        let reply = env.post(Call::Check, &state.device_key, &body);
         self.next_check = now
-            + match reply.status {
-                200 => {
-                    self.failures = 0;
-                    self.refusals = 0;
-                    let poll = Duration::from_secs(reply.poll_seconds.clamp(MIN_POLL, MAX_POLL));
-                    poll + env.jitter(poll / 10)
-                }
-                401 => self.refused(),
-                _ => self.backoff(env),
+            + if reply.done() {
+                self.failures = 0;
+                self.refusals = 0;
+                let poll = Duration::from_secs(reply.poll_seconds.clamp(MIN_POLL, MAX_POLL));
+                poll + env.jitter(poll / 10)
+            } else if reply.status == 401 {
+                self.refused()
+            } else {
+                self.backoff(env)
             };
-        let done = state.sessions_closed && env.password_fingerprint().is_none();
-        if reply.status == 200 && reply.action == "rotate" {
+        if !reply.done() {
+            return false;
+        }
+        let closed = state.sessions_closed && current.is_none();
+        if reply.action == "rotate" {
             self.request_rotation(env);
             // One that eHubt already holds would not count as a change.
             self.password = None;
-            if reply.close_sessions && !self.close && !done {
+            if reply.close_sessions && !closed {
                 self.close = true;
                 self.next_rotate = now;
                 env.update(&mut |s| s.close_sessions = true);
             }
         }
         // Once that request has ended, or there is a password to rotate again, the next one counts.
-        if reply.status == 200 && !(done && reply.close_sessions) {
+        if !(closed && reply.close_sessions) {
             env.update(&mut |s| s.sessions_closed = false);
         }
-        reply.status == 200 && reply.action == "reset"
+        reply.action == "reset"
     }
 
     /// True if eHubt refuses because a reset is waiting.
@@ -351,17 +436,19 @@ impl Worker {
             self.next_rotate = now + REFUSED_RETRY;
             return false;
         }
-        let Some(id) = env.device_id() else {
-            self.next_rotate = now + self.backoff(env);
-            return false;
-        };
-        let password = self.password(env);
-        let body = [("device_id", id.as_str()), ("password", password.as_str())];
+        let password = self
+            .password
+            .get_or_insert_with(|| env.random(PASSWORD_LEN))
+            .clone();
+        let body = [
+            ("device_id", state.device_id.as_str()),
+            ("password", password.as_str()),
+        ];
         // Local only after 200. If that response is lost, `rotate` stays set and this repeats
         // with the same password until both sides hold it.
         let reply = env.post(Call::Rotate, &state.device_key, &body);
         match reply.status {
-            200 if self.confirm(env, &password) => {}
+            200 if reply.ok && self.confirm(env, now, &password, None, self.close) => {}
             401 => self.next_rotate = now + self.refused(),
             409 if reply.action == "reset" => return true,
             _ => self.next_rotate = now + self.backoff(env),
@@ -369,49 +456,48 @@ impl Worker {
         false
     }
 
-    fn start_reset(&mut self, env: &mut dyn Env, now: Duration) -> Duration {
-        if env.update(&mut |s| s.reset_pending = true) {
-            return Duration::ZERO;
-        }
-        let wait = self.backoff(env);
-        self.next_check = now + wait;
-        wait
+    fn start_reset(&mut self, env: &mut dyn Env) -> Duration {
+        self.resetting = true;
+        env.update(&mut |s| s.reset_pending = true);
+        Duration::ZERO
     }
 
-    fn reset(&mut self, env: &mut dyn Env) -> Option<Duration> {
-        let state = env.load();
+    fn reset(&mut self, env: &mut dyn Env, state: &State) -> Option<Duration> {
         if state.enrolled {
-            // Password first, so a session closed below cannot simply come back.
-            if !env.set_password("") {
+            // Password first, so a session closed below cannot simply come back. If it cannot be
+            // removed they are closed all the same, and again once it is gone.
+            let removed = env.set_password("");
+            let gone = env.password_fingerprint().is_none();
+            if self.closed_without_password != Some(gone) {
+                self.closed_without_password = Some(gone);
+                env.close_connections();
+            }
+            if !removed {
                 return Some(self.backoff(env));
             }
             env.end_unattended();
-            env.close_connections();
             let saved = env.update(&mut |s| {
+                s.reset_pending = true;
                 s.enrolled = false;
                 s.rotate_pending = false;
                 s.close_sessions = false;
                 s.sessions_closed = false;
-                s.token.clear();
                 s.fingerprint.clear();
+                s.applied.clear();
             });
             if !saved {
                 return Some(self.backoff(env));
             }
         }
         if !state.device_key.is_empty() {
-            let status = match env.device_id() {
-                Some(id) => {
-                    let body = [("device_id", id.as_str())];
-                    env.post(Call::ResetDone, &state.device_key, &body).status
-                }
-                None => 0,
-            };
-            if status != 200 && status != 401 {
+            let body = [("device_id", state.device_id.as_str())];
+            let reply = env.post(Call::ResetDone, &state.device_key, &body);
+            if !reply.done() && reply.status != 401 {
                 return Some(self.backoff(env));
             }
         }
         let saved = env.update(&mut |s| {
+            s.device_id.clear();
             s.device_key.clear();
             s.reset_pending = false;
         });
@@ -435,37 +521,59 @@ mod tests {
     struct Server {
         token: String,
         password: String,
+        device_id: String,
         device_key: String,
+        // Of a device that enrolled again while its reset was waiting.
+        replaced_key: String,
         spent_token: String,
         reset: bool,
         action: String,
         close_sessions: bool,
+        // The last password that somebody who lost access was given.
+        lost_password: String,
+        applied: Option<String>,
         poll_seconds: u64,
         lose_responses: u32,
         fail_with: Option<u16>,
+        refuse_key: bool,
+        // Something else answers 200.
+        other_page: bool,
         calls: Vec<Call>,
     }
 
     impl Server {
         fn handle(&mut self, call: Call, bearer: &str, body: &HashMap<String, String>) -> u16 {
-            assert_eq!(body["device_id"], ID);
+            let same_device = self.device_id == body["device_id"];
             if call == Call::Enroll {
                 let key = &body["device_key"];
                 // Accepted even after the token has expired.
-                let retry = self.device_key == *key && self.spent_token == bearer;
+                let retry = same_device && self.device_key == *key && self.spent_token == bearer;
                 if !retry && (self.token.is_empty() || bearer != self.token) {
                     return 401;
                 }
-                if !retry && !self.device_key.is_empty() && !self.reset {
-                    return 409;
+                if !retry && same_device && !self.device_key.is_empty() {
+                    if !self.reset {
+                        return 409;
+                    }
+                    if self.device_key != *key {
+                        self.replaced_key = self.device_key.clone();
+                    }
                 }
+                self.device_id = body["device_id"].clone();
                 self.spent_token = bearer.to_owned();
                 self.device_key = key.clone();
                 self.password = body["password"].clone();
                 self.reset = false;
                 return 200;
             }
-            if self.device_key.is_empty() || bearer != self.device_key {
+            assert!(same_device);
+            if self.is_replaced(bearer) {
+                if call == Call::ResetDone {
+                    self.replaced_key.clear();
+                }
+                return if call == Call::Rotate { 409 } else { 200 };
+            }
+            if self.refuse_key || self.device_key.is_empty() || bearer != self.device_key {
                 return 401;
             }
             match call {
@@ -474,8 +582,9 @@ mod tests {
                     // The same password again is accepted but is not a change.
                     if self.password != body["password"] {
                         self.password = body["password"].clone();
-                        self.action.clear();
-                        self.close_sessions = false;
+                        if !self.close_sessions {
+                            self.action.clear();
+                        }
                     }
                     200
                 }
@@ -484,33 +593,59 @@ mod tests {
                     self.reset = false;
                     200
                 }
-                _ => 200,
+                _ => {
+                    // Only this proves that whoever had an earlier password is out.
+                    self.applied = body.get("applied").cloned();
+                    if self.applied == Some(sha256(&self.password))
+                        && self.close_sessions
+                        && self.password != self.lost_password
+                    {
+                        self.close_sessions = false;
+                        self.action.clear();
+                    }
+                    200
+                }
             }
         }
+
+        fn is_replaced(&self, bearer: &str) -> bool {
+            !self.replaced_key.is_empty() && bearer == self.replaced_key
+        }
+    }
+
+    fn sha256(text: &str) -> String {
+        format!("sha256-{text}")
     }
 
     #[derive(Default)]
     struct Fake {
+        id: String,
         state: State,
+        unreadable: bool,
         server: Server,
         password: String,
+        // What a restart would bring back.
+        saved_password: String,
         sessions: u32,
+        logging_in: u32,
         // The local password at the moment connections were closed.
         closed_with: Vec<String>,
         pinned: bool,
         fail_set_password: u32,
+        fail_save_password: u32,
         fail_update: bool,
+        fail_enrolment: bool,
         connect_during_rotate: bool,
         change_disabled: bool,
         counter: usize,
     }
 
     impl Env for Fake {
-        fn load(&self) -> State {
-            self.state.clone()
+        fn load(&self) -> Option<State> {
+            (!self.unreadable).then(|| self.state.clone())
         }
         fn update(&mut self, change: &mut dyn FnMut(&mut State)) -> bool {
-            if self.fail_update {
+            if self.fail_update || self.unreadable {
                 return false;
             }
             change(&mut self.state);
@@ -519,7 +654,7 @@ mod tests {
             true
         }
         fn device_id(&self) -> Option<String> {
-            Some(ID.to_owned())
+            Some(self.id.clone())
         }
         fn random(&mut self, len: usize) -> String {
             self.counter += 1;
@@ -533,12 +668,20 @@ mod tests {
             if call == Call::Rotate && std::mem::take(&mut self.connect_during_rotate) {
                 self.sessions += 1;
             }
-            if let Some(status) = self.server.fail_with {
+            if call == Call::ResetDone {
+                assert!(self.password.is_empty() && self.saved_password.is_empty());
+            }
+            if call == Call::Enroll && self.fail_enrolment {
+                return Reply::default();
+            }
+            let other_page = self.server.other_page.then_some(200);
+            if let Some(status) = self.server.fail_with.or(other_page) {
                 return Reply {
                     status,
                     ..Default::default()
                 };
             }
+            let replaced = self.server.is_replaced(bearer);
             let body = body
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -548,13 +691,14 @@ mod tests {
                 self.server.lose_responses -= 1;
                 return Reply::default();
             }
-            let action = if self.server.reset {
+            let action = if self.server.reset || replaced {
                 "reset".to_owned()
             } else {
                 self.server.action.clone()
             };
             Reply {
                 status,
+                ok: status == 200,
                 action,
                 close_sessions: self.server.close_sessions,
                 poll_seconds: self.server.poll_seconds,
@@ -563,13 +707,24 @@ mod tests {
         fn session_active(&self) -> bool {
             self.sessions > 0
         }
+        fn connection_open(&self) -> bool {
+            self.sessions + self.logging_in > 0
+        }
         fn set_password(&mut self, password: &str) -> bool {
             if self.fail_set_password > 0 {
                 self.fail_set_password -= 1;
                 return false;
             }
             self.password = password.to_owned();
+            if self.fail_save_password > 0 {
+                self.fail_save_password -= 1;
+                return false;
+            }
+            self.saved_password = password.to_owned();
             true
+        }
+        fn sha256(&self, text: &str) -> String {
+            sha256(text)
         }
         fn password_fingerprint(&self) -> Option<String> {
             (!self.password.is_empty()).then(|| format!("fp-{}", self.password))
@@ -580,6 +735,7 @@ mod tests {
         fn close_connections(&mut self) {
             self.closed_with.push(self.password.clone());
             self.sessions = 0;
+            self.logging_in = 0;
         }
         fn end_unattended(&mut self) {
             self.pinned = false;
@@ -597,7 +753,10 @@ mod tests {
     impl Device {
         fn new() -> Self {
             Self {
-                env: Fake::default(),
+                env: Fake {
+                    id: ID.to_owned(),
+                    ..Default::default()
+                },
                 worker: Worker::default(),
                 now: Duration::ZERO,
                 signal: false,
@@ -685,7 +844,7 @@ mod tests {
         device.run(1);
         assert!(!device.env.state.enrolled);
         assert!(device.env.password.is_empty());
-        let key = device.env.state.device_key.clone();
+        let key = device.env.state.new_key.clone();
         device.restart();
         device.run(1);
         assert!(device.env.state.enrolled);
@@ -726,6 +885,7 @@ mod tests {
     fn device_already_enrolled_by_another_key_is_refused() {
         let mut device = Device::new();
         device.give_token("token-1");
+        device.env.server.device_id = ID.to_owned();
         device.env.server.device_key = "someone else".to_owned();
         device.run(24 * 3600);
         assert_eq!(device.count(Call::Enroll), 1);
@@ -1016,12 +1176,10 @@ mod tests {
     fn a_new_enrolment_not_recognised_yet_is_checked_again_soon() {
         let mut device = Device::new();
         device.give_token("token-1");
-        // Enrol first, then have eHubt answer as if it had not caught up.
-        device.worker.step(&mut device.env, device.now, false);
-        assert!(device.env.state.enrolled);
-        device.env.server.fail_with = Some(401);
+        device.env.server.refuse_key = true;
         device.run(100);
-        device.env.server.fail_with = None;
+        assert!(device.env.state.enrolled);
+        device.env.server.refuse_key = false;
         device.env.server.action = "rotate".to_owned();
         device.run(30);
         assert_eq!(device.count(Call::Rotate), 1);
@@ -1029,6 +1187,7 @@ mod tests {
     }
 
     fn revoke(device: &mut Device) {
+        device.env.server.lost_password = device.env.server.password.clone();
         device.env.server.action = "rotate".to_owned();
         device.env.server.close_sessions = true;
     }
@@ -1221,6 +1380,290 @@ mod tests {
         device.restart();
         device.run(1);
         assert!(device.env.password != "older copy");
+        device.assert_match();
+    }
+
+    #[test]
+    fn the_password_in_use_is_reported_only_when_that_proves_something() {
+        let mut device = Device::enrolled();
+        let password = device.env.password.clone();
+        assert_eq!(device.env.server.applied, Some(sha256(&password)));
+        let mut check = |change: &dyn Fn(&mut Fake), reported: bool| {
+            device.env.password = password.clone();
+            device.env.sessions = 0;
+            device.env.logging_in = 0;
+            change(&mut device.env);
+            // Only the check: a changed password would be replaced straight after it.
+            device.env.change_disabled = true;
+            device.restart();
+            device.run(1);
+            assert_eq!(device.env.server.applied.is_some(), reported);
+        };
+        check(&|_| {}, true);
+        check(&|env| env.sessions = 1, false);
+        check(&|env| env.logging_in = 1, false);
+        check(&|env| env.password = "changed here".to_owned(), false);
+        check(&|env| env.password.clear(), false);
+        check(&|_| {}, true);
+    }
+
+    #[test]
+    fn a_rotation_is_reported_straight_away() {
+        let mut device = Device::enrolled();
+        device.env.server.poll_seconds = MAX_POLL;
+        device.restart();
+        device.open_session();
+        device.run(1);
+        device.close_session();
+        device.env.server.calls.clear();
+        device.run(60);
+        assert!(device.env.server.calls == [Call::Rotate, Call::Check]);
+        assert_eq!(
+            device.env.server.applied,
+            Some(sha256(&device.env.password))
+        );
+    }
+
+    #[test]
+    fn lost_access_is_not_forgotten_while_the_old_password_still_works() {
+        let mut device = Device::enrolled();
+        let first = device.env.password.clone();
+        device.open_session();
+        device.run(5);
+        revoke(&mut device);
+        // Twice in a row eHubt stores a password that the device never hears about.
+        for _ in 0..2 {
+            device.worker.next_check = device.now + Duration::from_secs(10);
+            device.worker.next_rotate = device.now;
+            device.worker.rotate = true;
+            device.worker.close = true;
+            device.env.server.lose_responses = 1;
+            device.run(5);
+            assert!(device.env.server.password != device.env.password);
+            device.worker.password = None;
+        }
+        assert!(device.env.password == first);
+        assert!(device.env.server.close_sessions);
+        assert_eq!(device.env.sessions, 1);
+        device.run(120);
+        assert_eq!(device.env.sessions, 0);
+        assert!(!device.env.server.close_sessions);
+        device.assert_match();
+        assert!(device.env.closed_with == [device.env.password.clone()]);
+    }
+
+    #[test]
+    fn lost_access_does_not_wait_for_an_earlier_retry() {
+        let mut device = Device::enrolled();
+        device.open_session();
+        device.run(5);
+        revoke(&mut device);
+        // eHubt asked before, and the next try is far off.
+        device.worker.close = true;
+        device.worker.rotate = true;
+        device.worker.next_rotate = Duration::from_secs(900);
+        device.run(60);
+        assert_eq!(device.env.sessions, 0);
+        device.assert_match();
+    }
+
+    #[test]
+    fn a_reset_is_confirmed_only_once_the_removal_is_saved() {
+        let mut device = Device::enrolled();
+        device.open_session();
+        device.env.server.reset = true;
+        device.env.fail_save_password = 3;
+        device.restart();
+        device.run(60);
+        assert_eq!(device.count(Call::ResetDone), 0);
+        assert!(!device.env.saved_password.is_empty());
+        assert_eq!(device.env.sessions, 0);
+        device.run(3600);
+        assert_eq!(device.count(Call::ResetDone), 1);
+        assert!(!device.env.state.enrolled);
+        assert_eq!(device.env.closed_with, [""]);
+    }
+
+    #[test]
+    fn a_reset_that_cannot_be_saved_still_ends_access() {
+        let mut device = Device::enrolled();
+        device.open_session();
+        device.env.server.reset = true;
+        device.env.fail_update = true;
+        device.restart();
+        device.run(3600);
+        assert!(device.env.password.is_empty());
+        assert_eq!(device.env.sessions, 0);
+        assert_eq!(device.count(Call::ResetDone), 0);
+        // Closed once, not at every try.
+        assert_eq!(device.env.closed_with, [""]);
+        device.env.fail_update = false;
+        device.run(3600);
+        assert_eq!(device.count(Call::ResetDone), 1);
+        assert!(!device.env.state.enrolled && !device.env.state.reset_pending);
+    }
+
+    #[test]
+    fn a_reset_closes_sessions_even_if_the_password_cannot_be_removed() {
+        let mut device = Device::enrolled();
+        let password = device.env.password.clone();
+        device.open_session();
+        device.env.server.reset = true;
+        device.env.fail_set_password = 2;
+        device.restart();
+        device.run(1);
+        assert_eq!(device.env.sessions, 0);
+        assert!(device.env.password == password);
+        // Somebody comes back with it before it is gone.
+        device.env.sessions = 1;
+        device.run(3600);
+        assert_eq!(device.env.sessions, 0);
+        assert!(device.env.closed_with == [password, String::new()]);
+        assert_eq!(device.count(Call::ResetDone), 1);
+    }
+
+    #[test]
+    fn a_device_whose_id_changed_keeps_talking_as_before() {
+        let mut device = Device::enrolled();
+        let first = device.env.password.clone();
+        device.env.id = "987654321".to_owned();
+        device.open_session();
+        device.run(5);
+        device.close_session();
+        device.run(3600);
+        // The fake server accepts no other id.
+        assert!(device.env.password != first);
+        device.assert_match();
+        device.env.server.reset = true;
+        device.run(3600);
+        assert_eq!(device.count(Call::ResetDone), 1);
+        assert!(!device.env.state.enrolled);
+    }
+
+    #[test]
+    fn a_device_whose_id_changed_can_be_enrolled_again() {
+        let mut device = Device::enrolled();
+        let old = device.env.state.clone();
+        let first = device.env.password.clone();
+        device.env.id = "987654321".to_owned();
+        device.open_session();
+        device.run(5);
+        device.give_token("token-2");
+        device.signal = true;
+        device.run(1);
+        assert!(device.env.state.device_id == "987654321");
+        assert!(device.env.state.device_key != old.device_key);
+        assert!(device.env.state.token.is_empty() && device.env.state.new_key.is_empty());
+        assert!(device.env.password != first);
+        assert_eq!(device.env.sessions, 0);
+        device.assert_match();
+        assert_eq!(
+            device.env.server.applied,
+            Some(sha256(&device.env.password))
+        );
+    }
+
+    #[test]
+    fn a_refused_token_changes_nothing_on_an_enrolled_device() {
+        for token in ["not ehubt's", "token-2"] {
+            let mut device = Device::enrolled();
+            let password = device.env.password.clone();
+            let old = device.env.state.clone();
+            device.open_session();
+            device.run(5);
+            // 401 for one, and 409 for the other because no reset was asked for.
+            device.env.server.token = "token-2".to_owned();
+            device.env.state.token = token.to_owned();
+            device.signal = true;
+            device.run(1);
+            assert_eq!(device.count(Call::Enroll), 2);
+            assert!(device.env.state.token.is_empty());
+            assert!(device.env.state.device_key == old.device_key);
+            assert!(device.env.state.device_id == old.device_id);
+            assert!(device.env.state.fingerprint == old.fingerprint);
+            assert!(device.env.password == password);
+            assert_eq!(device.env.sessions, 1);
+            device.close_session();
+            device.run(60);
+            assert_eq!(device.count(Call::Rotate), 1);
+            device.assert_match();
+        }
+    }
+
+    #[test]
+    fn enrolling_again_takes_the_place_of_a_waiting_reset() {
+        for lose_responses in [0, 1] {
+            let mut device = Device::enrolled();
+            let first = device.env.password.clone();
+            device.env.server.poll_seconds = MAX_POLL;
+            device.restart();
+            device.open_session();
+            device.run(5);
+            device.env.server.reset = true;
+            device.env.server.lose_responses = lose_responses;
+            device.give_token("token-2");
+            device.signal = true;
+            device.run(3 * 3600);
+            assert!(device.env.state.enrolled);
+            assert!(device.env.state.token.is_empty());
+            assert!(device.env.password != first);
+            assert_eq!(device.env.sessions, 0);
+            assert!(!device.env.server.reset);
+            device.assert_match();
+        }
+    }
+
+    #[test]
+    fn a_token_that_cannot_be_used_yet_holds_nothing_else_up() {
+        let mut device = Device::enrolled();
+        let first = device.env.password.clone();
+        device.open_session();
+        device.run(5);
+        device.env.fail_enrolment = true;
+        device.give_token("token-2");
+        revoke(&mut device);
+        device.run(120);
+        assert!(device.env.password != first);
+        assert_eq!(device.env.sessions, 0);
+        device.assert_match();
+        assert!(!device.env.state.token.is_empty());
+    }
+
+    #[test]
+    fn another_page_answering_200_counts_for_nothing() {
+        let mut device = Device::new();
+        device.give_token("token-1");
+        device.env.server.other_page = true;
+        device.run(3600);
+        assert!(!device.env.state.enrolled);
+        assert!(device.env.password.is_empty());
+
+        let mut device = Device::enrolled();
+        let password = device.env.password.clone();
+        device.env.state.rotate_pending = true;
+        device.env.server.other_page = true;
+        device.restart();
+        device.run(3600);
+        assert!(device.count(Call::Rotate) > 1);
+        assert!(device.env.password == password);
+        device.env.state.reset_pending = true;
+        device.run(3600);
+        assert!(device.count(Call::ResetDone) > 1);
+        assert!(device.env.state.reset_pending && !device.env.state.device_key.is_empty());
+    }
+
+    #[test]
+    fn a_state_that_cannot_be_read_is_tried_again() {
+        let mut device = Device::enrolled();
+        device.env.unreadable = true;
+        device.restart();
+        device.env.server.calls.clear();
+        device.run(3600);
+        assert!(device.env.server.calls.is_empty());
+        device.env.unreadable = false;
+        device.run(1000);
+        assert!(device.count(Call::Check) > 0);
+        assert!(device.env.state.enrolled);
         device.assert_match();
     }
 
