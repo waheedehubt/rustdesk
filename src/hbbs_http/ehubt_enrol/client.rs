@@ -1,4 +1,4 @@
-use super::state::{Call, Env, Reply, State, Worker};
+use super::state::{valid_token, Call, Env, Reply, State, Worker};
 use base::config::keys;
 use hbb_common::{
     anyhow::Context,
@@ -21,7 +21,7 @@ const API_URL: &str = "https://app.ehubt.io/api/remote-devices";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 // For everything a request needs, such as the name lookup and finding out which TLS works.
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 struct Signal {
@@ -42,9 +42,14 @@ fn state_file_name() -> String {
     format!("{}_ehubt.toml", crate::get_app_name())
 }
 
-/// None if there is a file that cannot be read, which does not mean "never enrolled".
+/// None if there is a file that cannot be read, which does not mean "never enrolled". An empty one
+/// is what losing power can leave; it is never saved like that.
 fn load_state(file: &Path) -> Option<State> {
-    match read_toml::<HashMap<String, String>>(file) {
+    let map = read_toml::<HashMap<String, String>>(file).and_then(|map| match map {
+        Some(map) if map.is_empty() => bail!("empty file"),
+        map => Ok(map.unwrap_or_default()),
+    });
+    match map {
         Ok(map) => Some(State::from_map(&map)),
         Err(err) => {
             log::error!("eHubt: could not read the enrolment state: {err}");
@@ -53,12 +58,12 @@ fn load_state(file: &Path) -> Option<State> {
     }
 }
 
-/// The default if there is no such file.
-fn read_toml<T: serde::de::DeserializeOwned + Default>(file: &Path) -> ResultType<T> {
+/// None if there is no such file.
+fn read_toml<T: serde::de::DeserializeOwned>(file: &Path) -> ResultType<Option<T>> {
     match std::fs::read_to_string(file) {
         // The parser's own message would quote the line, which may hold a key.
-        Ok(text) => toml::from_str(&text).ok().context("invalid file"),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(T::default()),
+        Ok(text) => Ok(Some(toml::from_str(&text).ok().context("invalid file")?)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err.into()),
     }
 }
@@ -105,10 +110,10 @@ pub fn is_managed() -> bool {
 
 /// Store a per-install enrolment token (forwarded from the CLI over service IPC) and wake the
 /// worker. A device that is enrolled already keeps what it has until eHubt accepts the token.
-/// False if it could not be saved.
+/// False if it is not a token or could not be saved.
 pub fn receive_token(token: String) -> bool {
     let token = token.trim();
-    let saved = !token.is_empty() && update_state(&mut |state| state.token = token.to_owned());
+    let saved = valid_token(token) && update_state(&mut |state| state.token = token.to_owned());
     if saved {
         wake(false);
     }
@@ -257,16 +262,17 @@ impl Env for Device {
         Config::is_disable_change_permanent_password()
     }
 
-    fn close_connections(&mut self) {
-        // Somebody connected may have read the one-time password on the screen, or have come in
-        // with one: a lost connection can use that again for a while.
+    fn renew_one_time_password(&mut self) {
         password_security::update_temporary_password();
+        // A lost connection can use the one it came in with again for a while.
         crate::Connection::forget_recent_sessions();
+    }
+
+    fn close_connections(&mut self) {
         // Not only the authenticated ones: a peer that has passed the password check may still be
         // waiting for its two-factor code.
         let conns = crate::Connection::alive_conns();
         crate::hbbs_http::sync::disconnect(conns.clone());
-        // Until they have ended, eHubt cannot be told that they are out.
         let started = Instant::now();
         while started.elapsed() < CLOSE_TIMEOUT
             && crate::Connection::alive_conns()
@@ -295,6 +301,7 @@ fn password_saved() -> bool {
     }
     let (password, salt) = Config::get_local_permanent_password_storage_and_salt();
     read_toml::<Saved>(&Config::file()).map_or(false, |saved| {
+        let saved = saved.unwrap_or_default();
         saved.password == password && (password.is_empty() || saved.salt == salt)
     })
 }
@@ -331,10 +338,6 @@ async fn request(call: Call, bearer: &str, body: &[(&str, &str)]) -> ResultType<
         .body(serde_json::to_string(&body)?)
         .send()
         .await?;
-    // Only possible with the default client, which is used if the proxy settings are wrong.
-    if response.url().as_str() != url {
-        bail!("unexpected redirect");
-    }
     let status = response.status().as_u16();
     let json: serde_json::Value =
         serde_json::from_slice(&response.bytes().await?).unwrap_or_default();
@@ -365,6 +368,9 @@ pub fn forget(config_dir: &Path) -> ResultType<()> {
             config["password"] = "".into();
             store_path(file, serde_json::from_value::<Config>(config)?)?;
         }
+    }
+    if !managed {
+        return Ok(std::fs::remove_file(state_file)?);
     }
     let left = State {
         managed,

@@ -467,7 +467,7 @@ pub fn core_main() -> Option<CoreMainAction> {
                         match crate::ipc::set_enrolment_token(token.to_owned()) {
                             Ok(true) => println!("Enrolment token accepted by service."),
                             Ok(false) => println!(
-                                "Service did not take the token (could not save it, or no response)."
+                                "Service did not take the token (not a valid one, not saved, or no response)."
                             ),
                             Err(err) => println!("{err}"),
                         }

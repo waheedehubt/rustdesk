@@ -90,6 +90,7 @@ try {
   Set-Password
   Uninstall-App
   Assert 'uninstall leaves its own password alone' ([bool](Get-StoredPassword $config))
+  Assert 'and the one in the user profile' ([bool](Get-StoredPassword $userConfig))
   Assert 'uninstall leaves no eHubt file' (-not (Test-Path $state))
 
   Write-Host 'An enrolled PC: upgrade'

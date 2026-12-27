@@ -276,7 +276,7 @@ pub async fn create_http_client_async_with_url(url: &str) -> AsyncClient {
 }
 
 /// As `create_http_client_async_with_url_strict`, for a request with a credential that must not go
-/// anywhere else.
+/// anywhere else: no redirects, and an error instead of a default client if one cannot be made.
 #[cfg(any(windows, target_os = "android"))]
 pub async fn create_http_client_async_with_url_strict_no_redirect(
     url: &str,
@@ -286,8 +286,31 @@ pub async fn create_http_client_async_with_url_strict_no_redirect(
     let proxy_conf = Config::get_socks();
     let tls_type =
         get_cached_tls_type(get_url_for_tls(url, &proxy_conf)).unwrap_or(TlsType::Rustls);
-    let builder = AsyncClient::builder().redirect(reqwest::redirect::Policy::none());
-    Ok(configure_http_client!(builder, tls_type, false, AsyncClient))
+    let mut builder = AsyncClient::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none());
+    builder = match tls_type {
+        TlsType::NativeTls => builder.use_native_tls(),
+        #[cfg(target_os = "android")]
+        _ => builder.use_preconfigured_tls(hbb_common::verifier::client_config(false)?),
+        #[cfg(not(target_os = "android"))]
+        _ => builder.use_rustls_tls(),
+    };
+    if let Some(conf) = proxy_conf {
+        let proxy = Proxy::from_conf(&conf, None)?.intercept;
+        let mut to_proxy = reqwest::Proxy::all(match &proxy {
+            ProxyScheme::Http { host, .. } => format!("http://{host}"),
+            ProxyScheme::Https { host, .. } => format!("https://{host}"),
+            ProxyScheme::Socks5 { addr, .. } => format!("socks5://{addr}"),
+        })?;
+        if let Some(auth) = proxy.maybe_auth() {
+            if !auth.username().is_empty() && !auth.password().is_empty() {
+                to_proxy = to_proxy.basic_auth(auth.username(), auth.password());
+            }
+        }
+        builder = builder.proxy(to_proxy);
+    }
+    Ok(builder.build()?)
 }
 
 pub async fn create_http_client_async_with_url_strict(url: &str) -> ResultType<AsyncClient> {
